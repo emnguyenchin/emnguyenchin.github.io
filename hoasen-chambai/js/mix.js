@@ -117,6 +117,19 @@ const TAG_RE = /^\s*<#?g([0-3])>\s*$/i, END_RE = /^[\s\-–—_.*]*HẾT[\s\-–
 const SOL_RE = /^\s*(?:Lời\s*giải|Hướng\s*dẫn\s*giải|(?:Giải|Hướng\s*dẫn|Explain|Solution)\s*(?:[:.]|$))/i;
 const PICK_RE = /(?:Chọn|chọn|CHỌN)\s+(?:đáp án\s+|phương án\s+)?([A-D])(?![\p{L}\d])/u;
 
+// Phần đáp án đặt sau chữ HẾT: đọc bảng để lấy đáp án, rồi bỏ hẳn khỏi đề đã trộn
+const TAIL_RE = /^\s*(?:BẢNG\s+)?(?:ĐÁP\s*ÁN|HƯỚNG\s*DẪN\s*(?:GIẢI|CHẤM)|LỜI\s*GIẢI)(?![\p{L}\d])/iu, SELF_RE = /(?:^|[^\p{L}])(?:ý|câu|mệnh đề|khẳng định|phần)\s+[a-d]\s*\)/iu;
+function readTables(tail) {
+  const k = { p1: {}, p2: {}, p3: {} };
+  for (const t of tail) {
+    if (!is(t, 'tbl')) continue;
+    const rows = [...t.childNodes].filter(e => is(e, 'tr')).map(tr => [...tr.childNodes].filter(e => is(e, 'tc')).map(c => [...c.getElementsByTagNameNS(W, 'p')].map(plain).join(' ').trim()));
+    if (rows[0]?.slice(1, 5).map(x => x.replace(/[^a-d]/gi, '').toLowerCase()).join('') === 'abcd') { rows.slice(1).forEach(r => { const n = parseInt(r[0].replace(/\D/g, '')), v = tfAns(r.slice(1, 5).join(' ')); if (n && v) k.p2[n] = v; }); continue; }
+    for (let i = 0; i + 1 < rows.length; i += 2) rows[i].forEach((c, j) => { const v = (rows[i + 1][j] || '').trim(); if (!/^\d{1,2}$/.test(c) || !v) return; if (/^[A-D]$/.test(v)) k.p1[+c] = v; else if (/^-?[\d.,]+$/.test(normNum(v))) k.p3[+c] = normNum(v); else if (tfAns(v)) k.p2[+c] = tfAns(v); });
+  }
+  return k;
+}
+
 function findOpts(blocks, letters) {
   let best = null, cur = null;
   blocks.forEach((p, bi) => {
@@ -134,15 +147,17 @@ function findOpts(blocks, letters) {
 }
 
 function analyse(doc, dflt) {
-  const body = doc.getElementsByTagNameNS(W, 'body')[0], qs = [], tags = [], heads = [];
+  const body = doc.getElementsByTagNameNS(W, 'body')[0], qs = [], tags = [], tail = [];
   let part = 0, group = 0, mode = dflt, cur = null, partId = 0, ended = false;
   for (const el of [...body.childNodes]) {
     if (el.nodeType !== 1 || is(el, 'sectPr')) { cur = null; continue; }
+    if (tail.length) { tail.push(el); continue; }
     const s = is(el, 'p') ? text(el) : '';
+    if (ended && TAIL_RE.test(s)) { cur = null; for (let p = el.previousSibling; p && is(p, 'p') && !text(p).trim(); p = p.previousSibling) tail.push(p); tail.push(el); continue; }
     if (is(el, 'p')) {
       let m;
       if ((m = TAG_RE.exec(s))) { mode = +m[1]; tags.push(el); group++; cur = null; continue; }
-      if ((m = PART_RE.exec(s))) { part = { I: 1, II: 2, III: 3, IV: 4 }[m[1].toUpperCase()] || +m[1]; partId++; group++; cur = null; ended = false; heads.push(s.trim()); continue; }
+      if ((m = PART_RE.exec(s))) { part = { I: 1, II: 2, III: 3, IV: 4 }[m[1].toUpperCase()] || +m[1]; partId++; group++; cur = null; ended = false; continue; }
       if (END_RE.test(s)) { cur = null; ended = true; continue; }
       if (!ended && (m = Q_RE.exec(s))) { const at = s.indexOf(m[1], m[0].search(/\d/) - 0); cur = { blocks: [], num: +m[1], at: m.index + m[0].search(/\d/), len: m[1].length, part, partId, group, mode }; qs.push(cur); void at; }
     }
@@ -181,6 +196,7 @@ function analyse(doc, dflt) {
       const multi = q.o.some((o, i) => o.extra.length && q.o.some((x, j) => j !== i && x.p === o.p));
       q.opts = (q.mode & 2) > 0; const txt = q.o.map((o, i) => plain(o.p).slice(o.cs, o.ce));
       if (q.opts && multi) { q.opts = false; q.note = 'phương án dàn trang phức tạp nên giữ nguyên thứ tự phương án'; }
+      if (q.opts && q.type === 'p2' && q.o.some(o => SELF_RE.test(plain(o.p).slice(o.cs)))) { q.opts = false; q.note = 'có ý nhắc tới ý khác nên giữ nguyên thứ tự a, b, c, d'; }
       if (q.opts && txt.some(t => REF.test(t.trim()))) { q.opts = false; q.note = 'có phương án nhắc tới phương án khác nên giữ nguyên thứ tự phương án'; }
     } else {
       const one = pre.find((b, i) => i && is(b, 'p') && /^\s*A\s*[.)]\s*\S/.test(plain(b)) && plain(b).trim().length < 24);
@@ -192,8 +208,10 @@ function analyse(doc, dflt) {
     }
     q.order = q.type !== 'tl' && (q.mode & 1) > 0 && !q.blocks.some(b => b.getElementsByTagNameNS(W, 'sectPr').length);
   }
+  const tb = readTables(tail), no = { p1: 0, p2: 0, p3: 0, tl: 0 };
+  qs.forEach(q => { const n = ++no[q.type], v = tb[q.type]?.[n] ?? tb[q.type]?.[q.num]; if (!v) return; if (!q.ans) q.ans = v; else if (q.type === 'p3' ? normNum(q.ans) !== normNum(v) : q.ans !== v) q.note = `trong đề đánh dấu ${q.ans} nhưng bảng đáp án ghi ${v}, đang lấy ${q.ans}`; });
   let g = 0; qs.forEach((q, i) => { const p = qs[i - 1]; if (p && (p.group0 !== q.group || p.type !== q.type)) g++; q.group0 = q.group; q.group = g; });
-  return { body, qs, tags };
+  return { body, qs, tags, tail };
 }
 
 function setCode(doc, code) {
@@ -207,7 +225,8 @@ function setCode(doc, code) {
 const clear = r => { if (!is(r, 'r')) return; if (isU(r)) setR(r, 'u', null); if (isRed(r)) setR(r, 'color', null); if (isHi(r)) setR(r, 'highlight', null); };
 
 function apply(doc, dflt, pl, code, teacher, qsMain) {
-  const { body, qs, tags } = analyse(doc, dflt), mk = () => doc.createComment('x');
+  const { body, qs, tags, tail } = analyse(doc, dflt), mk = () => doc.createComment('x');
+  tail.forEach(e => { if (!e.getElementsByTagNameNS(W, 'sectPr').length) e.remove(); });
   qs.forEach((q, i) => {
     const ans = newAns(qsMain[i], pl.perm[i]);
     if (q.o) {
@@ -229,6 +248,11 @@ function apply(doc, dflt, pl, code, teacher, qsMain) {
       if (teacher) seg.forEach((s, k) => { if (q.type === 'p1' ? 'ABCD'[k] === ans : ans[k] === 'Đ') s.lab.filter(r => is(r, 'r') && chars({ childNodes: [r] }).some(x => /\S/.test(x.ch))).forEach(r => { setR(r, 'u', 'single'); setR(r, 'color', 'C00000'); }); });
     }
     if (teacher) {
+      if (q.type === 'p2' && q.opts) { // lời giải từng ý đổi chỗ theo các ý
+        const L = [[], [], [], []]; let c = -1, bad = false;
+        q.blocks.slice(q.sol + 1).forEach(b => { const m = is(b, 'p') && /^\s*([a-d])\s*[).]/.exec(text(b)); if (m) { if ('abcd'.indexOf(m[1]) !== ++c) bad = true; } if (c >= 0 && c < 4) L[c].push(b); });
+        if (c === 3 && !bad) { const e = mk(), p = pl.perm[i]; L[0][0].before(e); const out = p.flatMap(j => L[j]); e.after(...out); e.remove(); p.forEach((j, k) => { const s = text(L[j][0]), a = s.search(/[a-d]/); replaceRange(L[j][0], a, a + 1, 'abcd'[k]); }); q.blocks = [...q.blocks.filter(b => !out.includes(b)), ...out]; }
+      }
       if (q.type === 'p1' && ans) q.blocks.slice(q.sol).forEach(b => { if (!is(b, 'p')) return; const m = PICK_RE.exec(text(b)); if (m) { const a = m.index + m[0].length - 1; replaceRange(b, a, a + 1, ans); } });
       [...q.keyP, ...(q.oneP ? [q.oneP] : [])].forEach(b => { b.remove(); q.blocks.splice(q.blocks.indexOf(b), 1); });
       if (q.type !== 'tl') {

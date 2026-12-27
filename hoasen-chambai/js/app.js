@@ -356,7 +356,7 @@ b) …
 PHẦN III. Câu trả lời ngắn
 Câu 1. Nội dung câu hỏi
 Đáp án: 2,35                          tối đa 4 ký tự</pre>
-  <p>Có thể thay gạch chân bằng một dòng <b>Đáp án: C</b> hoặc <b>Đáp án: ĐSSĐ</b>. Phần sau chữ “Lời giải” chỉ xuất hiện trong bản có đáp án. Số câu phải gõ tay, không dùng đánh số tự động của Word.</p>
+  <p>Có thể thay gạch chân bằng một dòng <b>Đáp án: C</b> hoặc <b>Đáp án: ĐSSĐ</b>. Phần sau chữ “Lời giải” chỉ xuất hiện trong bản có đáp án. Bảng đáp án đặt sau chữ HẾT cũng được đọc, và luôn bị bỏ khỏi đề học sinh. Số câu phải gõ tay, không dùng đánh số tự động của Word.</p>
   <p>Muốn khoá riêng một nhóm câu, đặt trên một dòng trước nhóm đó: <b>&lt;g0&gt;</b> giữ nguyên hết, <b>&lt;g1&gt;</b> chỉ đảo câu, <b>&lt;g2&gt;</b> chỉ đảo phương án, <b>&lt;g3&gt;</b> đảo cả hai. Câu hỏi chùm chung một đoạn dẫn thì dùng &lt;g0&gt; hoặc &lt;g2&gt;.</p>
   <p>Chỗ ghi “Mã đề: ....” trong đề, đầu trang hay chân trang được điền tự động.</p></section>
   <section><h2>Soạn đề LaTeX</h2><p>Dùng gói ex_test: mỗi câu trong môi trường ex, với \\choice, \\choiceTF, \\shortans và \\True ở phương án đúng. Hình TikZ và lời giải được giữ nguyên.</p></section>
