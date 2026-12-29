@@ -1,5 +1,5 @@
 // Nhận dạng phiếu: tìm ô định vị, nắn phẳng, đo độ đậm từng ô tròn. Chạy hoàn toàn trên máy.
-import { bubbles, CORNERS, MIDS, ORIENT } from './sheet.js';
+import { bubbles, CORNERS, MIDS, ORIENT, TYPE } from './sheet.js';
 
 export function toGray(img) {
   const { data, width: w, height: h } = img, g = new Uint8Array(w * h);
@@ -168,5 +168,38 @@ export function flatten(img, loc, s = 4) { // ảnh phiếu đã nắn phẳng, 
 
 export function scan(img, n) {
   const G = toGray(img), loc = locate(G) || locate(G, 1700);
-  return loc ? { loc, ...read(G, loc, n) } : null;
+  if (!loc) return null;
+  // loại giấy: 0 phiếu trắc nghiệm, 1 giấy tự luận mặt trước, 2 mặt sau
+  const px = (x, y) => { let s = 0; for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) { const [u, v] = loc.map(x + i * .7, y + j * .7), a = Math.round(u), b = Math.round(v); s += a < 0 || b < 0 || a >= G.w || b >= G.h ? 255 : G.g[b * G.w + a]; } return s / 9; };
+  const w = (px(105, 25.4) + px(60, 25.4)) / 2, on = TYPE.map(p => px(...p) < w * .62), type = on[0] ? on[1] ? 2 : 1 : 0;
+  return type === 2 ? { loc, type, ids: [], weak: [] } : { loc, type, ...read(G, loc, type ? { p1: 0, p2: 0, p3: 0 } : n) };
+}
+
+// Nắn một vùng về hình chữ nhật W x H. src là 4 góc theo chiều kim đồng hồ, hoặc hàm (x, y tính bằng mm trên A4)
+export function warp(img, src, W, H) {
+  const f = typeof src === 'function' ? (x, y) => src(x * 210 / W, y * 297 / H) : homography([[0, 0], [W, 0], [W, H], [0, H]], src), out = new ImageData(W, H), d = out.data, s = img.data, w = img.width, h = img.height;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const [u, v] = f(x + .5, y + .5), a = Math.floor(u), b = Math.floor(v), o = (y * W + x) * 4; d[o + 3] = 255;
+    if (a < 0 || b < 0 || a >= w - 1 || b >= h - 1) { d[o] = d[o + 1] = d[o + 2] = 235; continue; }
+    const p = u - a, q = v - b, i = (b * w + a) * 4, r = i + w * 4;
+    for (let k = 0; k < 3; k++) d[o + k] = (s[i + k] * (1 - p) + s[i + 4 + k] * p) * (1 - q) + (s[r + k] * (1 - p) + s[r + 4 + k] * p) * q;
+  }
+  return out;
+}
+
+// Tìm tờ giấy sáng trên nền tối của ảnh chụp giấy thường. Không chắc thì trả về null để giữ nguyên ảnh
+export function paperQuad(img) {
+  const S = shrink(toGray(img), 500), { g, w, h } = S, hist = new Float64Array(256); g.forEach(v => hist[v]++);
+  let sum = 0, sb = 0, wb = 0, best = 0, t = 128; hist.forEach((c, i) => sum += c * i);
+  for (let i = 0; i < 256; i++) { wb += hist[i]; if (!wb) continue; const wf = g.length - wb; if (!wf) break; sb += i * hist[i]; const v = wb * wf * (sb / wb - (sum - sb) / wf) ** 2; if (v > best) { best = v; t = i; } }
+  let hi = 0, lo = 0, nh = 0; g.forEach(v => { if (v > t) { hi += v; nh++; } else lo += v; }); if (!nh || nh === g.length || hi / nh - lo / (g.length - nh) < 45) return null;
+  const seen = new Uint8Array(g.length), st = new Int32Array(g.length); let top = null;
+  for (let i = 0; i < g.length; i++) {
+    if (seen[i] || g[i] <= t) continue; let sp = 0, n = 0; const e = [[1e9], [1e9], [1e9], [1e9]]; st[sp++] = i; seen[i] = 1;
+    while (sp) { const p = st[--sp], x = p % w, y = (p / w) | 0; n++;[x + y, y - x, -x - y, x - y].forEach((v, k) => { if (v < e[k][0]) e[k] = [v, x, y]; }); if (x && !seen[p - 1] && g[p - 1] > t) { seen[p - 1] = 1; st[sp++] = p - 1; } if (x < w - 1 && !seen[p + 1] && g[p + 1] > t) { seen[p + 1] = 1; st[sp++] = p + 1; } if (y && !seen[p - w] && g[p - w] > t) { seen[p - w] = 1; st[sp++] = p - w; } if (y < h - 1 && !seen[p + w] && g[p + w] > t) { seen[p + w] = 1; st[sp++] = p + w; } }
+    if (!top || n > top.n) top = { n, q: e.map(a => [a[1], a[2]]) };
+  }
+  const q = top.q, area = Math.abs(q.reduce((a, p, i) => { const r = q[(i + 1) % 4]; return a + p[0] * r[1] - r[0] * p[1]; }, 0)) / 2; if (area < w * h * .25 || area > w * h * .97 || top.n < area * .82 || top.n > area * 1.08) return null;
+  const L = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]), W = Math.max(L(q[0], q[1]), L(q[3], q[2])), H = Math.max(L(q[1], q[2]), L(q[0], q[3])), k = Math.min(1800 / Math.max(W, H), S.k * 1.2);
+  return { pts: q.map(p => [(p[0] + .5) * S.k, (p[1] + .5) * S.k]), w: Math.round(W * k), h: Math.round(H * k) };
 }

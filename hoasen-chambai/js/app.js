@@ -1,5 +1,6 @@
 import { MAX, sheetSVG, bubbles, decode, encode, grade, normNum } from './sheet.js';
 import { scan, flatten } from './omr.js';
+import essayModule from './essay.js';
 import { openWord, openTex, plan, keyOf, warnings, rng } from './mix.js';
 
 const $ = (s, r = document) => r.querySelector(s), main = $('#main'), dlg = $('#dlg');
@@ -30,9 +31,11 @@ const nq = () => cut(count(E));
 
 function view(r) { // một bài: đọc ô tô, ghép tên, tính điểm
   const a = decode(r.ids, nq()), key = E.keys[a.code], g = grade(a, key, E.pts), st = E.roster.find(s => sid(s.sbd) === sid(a.sbd) && sid(a.sbd));
-  const flags = [...a.flags]; if (!key) flags.unshift(a.code ? `Không có đáp án mã ${a.code}` : 'Chưa biết mã đề'); if (E.roster.length && !st) flags.unshift('SBD không có trong danh sách');
+  const es = r.essay ? TL.state(r) : null, mc = Object.keys(E.keys).length > 0, only = !mc && !!es; // only: kỳ chỉ có tự luận
+  const flags = [...a.flags]; if (only) { for (let i = flags.length; i--;) if (/mã đề/.test(flags[i]) && E.essay.sets.length < 2) flags.splice(i, 1); } else if (!key) flags.unshift(a.code ? `Không có đáp án mã ${a.code}` : 'Chưa biết mã đề'); if (E.roster.length && !st) flags.unshift('SBD không có trong danh sách');
   if (r.weak?.length) flags.push(`${r.weak.length} ô tô mờ hoặc tẩy chưa sạch`);
-  return { ...a, g, key, st, flags, need: flags.length > 0 && !r.seen, name: st?.name || r.name || '', cls: st?.cls || r.cls || '', total: g.total === null ? null : g.total + (r.tl || 0) };
+  if (es && !es.done) flags.push('Tự luận: ' + es.label.toLowerCase()); if (r.omr === false && mc) flags.push('Chưa có phiếu trắc nghiệm');
+  return { ...a, g, key, st, es, flags, need: (flags.length > 0 && !r.seen) || (es && !es.done), name: st?.name || r.name || '', cls: st?.cls || r.cls || '', total: (es && !es.done) || (r.omr === false && mc) || (g.total === null && !only) ? null : (g.total || 0) + (r.tl || 0) };
 }
 
 /* ---------- hộp thoại ---------- */
@@ -43,9 +46,9 @@ const sure = async (t, b) => (await ask(`<h2>${t}</h2><p>${b}</p><div class="row
 let stopCam = () => { };
 async function route() {
   stopCam(); if (dlg.open) dlg.close();
-  const [, p, id, tab = 'de'] = location.hash.split('/');
+  const [, p, id, tab = 'de', sub] = location.hash.split('/');
   if (p === 'huong-dan') return guide();
-  if (p === 'ky') { E = (await db.all()).find(e => e.id === id); if (!E) { location.hash = '#/'; return; } return exam(tab); }
+  if (p === 'ky') { E = (await db.all()).find(e => e.id === id); if (!E) { location.hash = '#/'; return; } return exam(tab, sub); }
   home();
 }
 addEventListener('hashchange', () => { route(); scrollTo(0, 0); });
@@ -61,7 +64,7 @@ async function home() {
   $('#open').onclick = async () => load((await pick('.docx,.tex'))[0]);
   const d = $('#drop'); d.ondragover = e => { e.preventDefault(); d.classList.add('on'); }; d.ondragleave = () => d.classList.remove('on'); d.ondrop = e => { e.preventDefault(); d.classList.remove('on'); load(e.dataTransfer.files[0]); };
   $('#blank').onclick = async () => { E = newExam(); await keep(); location.hash = `#/ky/${E.id}/de`; };
-  main.querySelectorAll('[data-x]').forEach(b => b.onclick = async () => { const e = all.find(x => x.id === b.dataset.x); if (await sure('Xoá kỳ này?', `“${esc(e.name)}” cùng ${e.results.length} bài đã chấm sẽ mất hẳn, không lấy lại được.`)) { for (const r of e.results) await db.delImg(r.id); await db.del(e.id); home(); } });
+  main.querySelectorAll('[data-x]').forEach(b => b.onclick = async () => { const e = all.find(x => x.id === b.dataset.x); if (await sure('Xoá kỳ này?', `“${esc(e.name)}” cùng ${e.results.length} bài đã chấm sẽ mất hẳn, không lấy lại được.`)) { for (const r of e.results) { await db.delImg(r.id); for (const p of r.essay?.pages || []) await db.delImg(p.id); } await db.del(e.id); home(); } });
   $('#bk').onclick = () => { save(JSON.stringify({ app: 'hoasen-chambai', exams: all }), `sao-luu-chambai-${new Date().toISOString().slice(0, 10)}.json`); toast('Đã sao lưu đáp án, danh sách và điểm. Ảnh phiếu không nằm trong file này.'); };
   $('#rs').onclick = async () => { const [f] = await pick('.json'); if (!f) return; try { const j = JSON.parse(await f.text()); if (j.app !== 'hoasen-chambai') throw 0; const have = new Set(all.map(e => e.id)); let n = 0; for (const e of j.exams) if (!have.has(e.id)) { await db.put({ ...newExam(), ...e }); n++; } toast(`Đã khôi phục ${n} kỳ. Kỳ đang có sẵn được giữ nguyên.`); home(); } catch { toast('File này không phải bản sao lưu của HOASEN-CHAMBAI'); } };
 }
@@ -72,15 +75,15 @@ async function readSrc(f) {
   throw new Error(/\.doc$/i.test(f.name) ? 'File .doc đời cũ: mở bằng Word rồi lưu lại thành .docx' : 'Chỉ nhận file .docx hoặc .tex');
 }
 
-const TABS = [['de', 'Đề, đáp án'], ['phieu', 'In phiếu'], ['cham', 'Chấm bài'], ['ket-qua', 'Kết quả']];
-function exam(tab) {
+const TABS = [['de', 'Đề, đáp án'], ['phieu', 'In phiếu'], ['cham', 'Chấm bài'], ['tu-luan', 'Tự luận'], ['ket-qua', 'Kết quả']];
+function exam(tab, sub) {
   main.innerHTML = `<div class="row sp"><h1 style="overflow-wrap:anywhere">${esc(E.name)}</h1><button class="txt" id="info">Sửa thông tin</button></div>
   <nav class="tabs" aria-label="Các bước">${TABS.map(([k, t]) => `<a href="#/ky/${E.id}/${k}"${k === tab ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div id="t"></div>`;
   $('#info').onclick = async () => {
     const { v, form } = await ask(`<h2>Thông tin kỳ kiểm tra</h2><div class="grid" style="margin-bottom:18px">${[['name', 'Tên kỳ'], ['subject', 'Môn'], ['school', 'Trường'], ['date', 'Ngày kiểm tra']].map(([k, l]) => `<label class="f">${l}<input name="${k}" value="${esc(E[k])}"></label>`).join('')}</div><button class="pri" value="ok">Lưu</button> <button value="">Đóng</button>`);
     if (v === 'ok') { for (const k of ['name', 'subject', 'school', 'date']) E[k] = form.elements[k].value.trim(); E.name ||= 'Kỳ kiểm tra'; await keep(); exam(tab); }
   };
-  ({ de: tabDe, phieu: tabPhieu, cham: tabCham, 'ket-qua': tabKQ }[tab] || tabDe)($('#t'));
+  ({ de: tabDe, phieu: tabPhieu, cham: tabCham, 'tu-luan': x => TL.tab(x, sub), 'ket-qua': tabKQ }[tab] || tabDe)($('#t'));
 }
 
 /* ---------- 1. Đề và đáp án ---------- */
@@ -162,20 +165,21 @@ function mixer(box, s, el) {
 }
 
 /* ---------- 2. In phiếu ---------- */
-const p = { size: 'A4', who: 'blank', copies: 1, code: false };
+const p = { size: 'A4', who: 'blank', copies: 1, code: false, kind: 'tn', back: true };
 function tabPhieu(el) {
   const codes = Object.keys(E.keys), base = { title: E.name, subject: E.subject, school: E.school, date: E.date, n: nq() }; if (!E.roster.length) p.who = 'blank';
   const cls = [...new Set(E.roster.map(s => s.cls))];
   el.innerHTML = `<div class="two"><div><section><h2>Danh sách lớp</h2><p>${E.roster.length ? `${E.roster.length} học sinh${cls.filter(Boolean).length ? ', lớp ' + esc(cls.join(', ')) : ''}.` : 'Có danh sách thì phiếu in sẵn họ tên và SBD, khi chấm tự ghép tên. Không có vẫn in phiếu trắng được.'}</p><div class="row"><button id="in">${E.roster.length ? 'Thay danh sách' : 'Nhập từ Excel'}</button><button class="txt" id="tpl">Tải file mẫu</button></div></section>
-  <section><h2>In phiếu trả lời</h2><label class="c"><input type="radio" name="who" value="blank"${p.who === 'blank' ? ' checked' : ''}>Phiếu trắng</label><label class="c"><input type="radio" name="who" value="roster"${p.who === 'roster' ? ' checked' : ''}${E.roster.length ? '' : ' disabled'}>Mỗi học sinh một phiếu có sẵn tên và SBD</label>
+  <section><h2>In phiếu</h2><div class="row" style="gap:4px 28px;margin-bottom:8px"><label class="c"><input type="radio" name="kind" value="tn"${p.kind === 'tn' ? ' checked' : ''}>Phiếu trắc nghiệm</label><label class="c"><input type="radio" name="kind" value="tl"${p.kind === 'tl' ? ' checked' : ''}>Giấy làm bài tự luận</label></div>${p.kind === 'tl' ? `<label class="c"><input type="checkbox" id="back"${p.back ? ' checked' : ''}>Kèm mặt sau, in hai mặt</label>` : ''}<label class="c"><input type="radio" name="who" value="blank"${p.who === 'blank' ? ' checked' : ''}>Phiếu trắng</label><label class="c"><input type="radio" name="who" value="roster"${p.who === 'roster' ? ' checked' : ''}${E.roster.length ? '' : ' disabled'}>Mỗi học sinh một phiếu có sẵn tên và SBD</label>
   <label class="c"><input type="checkbox" id="code"${p.code ? ' checked' : ''}${codes.length ? '' : ' disabled'}>Tô sẵn mã đề, xoay vòng ${esc(codes.join(', '))}</label>
-  <div class="grid" style="margin:14px 0 18px"><label class="f">Khổ giấy<select id="size"><option value="A4">A4, một phiếu</option><option value="A5"${p.size === 'A5' ? ' selected' : ''}>A4 ngang, hai phiếu A5</option></select></label><label class="f">Số phiếu trắng<input type="number" id="copies" min="1" max="200" value="${p.copies}"></label></div>
+  <div class="grid" style="margin:14px 0 18px"><label class="f">Khổ giấy<select id="size"><option value="A4">A4, một phiếu</option>${p.kind === 'tl' ? '' : `<option value="A5"${p.size === 'A5' ? ' selected' : ''}>A4 ngang, hai phiếu A5</option>`}</select></label><label class="f">Số phiếu trắng<input type="number" id="copies" min="1" max="200" value="${p.copies}"></label></div>
   <button class="pri" id="pr">In hoặc lưu PDF</button><p class="muted small" style="margin-top:12px">Trong hộp thoại in, chọn tỉ lệ 100%, lề “Không có”. Đừng để máy in cắt mất các ô vuông đen.</p></section></div><div class="sheet" id="pv"></div></div>`;
-  const list = () => (p.who === 'roster' ? E.roster : Array(p.copies).fill(null)).map((st, i) => sheetSVG({ ...base, student: st, code: p.code && codes.length ? codes[i % codes.length] : '' }));
-  const pv = () => $('#pv').innerHTML = sheetSVG({ ...base, student: p.who === 'roster' ? E.roster[0] : null, code: p.code ? codes[0] || '' : '' }); pv();
+  const essay = p.kind === 'tl' ? 1 : 0, list = () => (p.who === 'roster' ? E.roster : Array(p.copies).fill(null)).flatMap((st, i) => [sheetSVG({ ...base, essay, student: st, code: p.code && codes.length ? codes[i % codes.length] : '' }), ...(essay && p.back ? [sheetSVG({ essay: 2 })] : [])]);
+  el.querySelectorAll('[name=kind]').forEach(r => r.onchange = () => { p.kind = r.value; tabPhieu(el); }); if ($('#back')) $('#back').onchange = e => p.back = e.target.checked;
+  const pv = () => $('#pv').innerHTML = sheetSVG({ ...base, essay, student: p.who === 'roster' ? E.roster[0] : null, code: p.code ? codes[0] || '' : '' }); pv();
   el.querySelectorAll('[name=who]').forEach(r => r.onchange = () => { p.who = r.value; pv(); }); $('#code').onchange = e => { p.code = e.target.checked; pv(); }; $('#size').onchange = e => p.size = e.target.value; $('#copies').onchange = e => p.copies = Math.min(200, Math.max(1, +e.target.value || 1));
   $('#pr').onclick = () => {
-    const a = list(), two = p.size === 'A5'; let h = `<style>@page{size:A4 ${two ? 'landscape' : 'portrait'};margin:0}</style>`;
+    const a = list(), two = p.size === 'A5' && !essay; let h = `<style>@page{size:A4 ${two ? 'landscape' : 'portrait'};margin:0}</style>`;
     if (two) for (let i = 0; i < a.length; i += 2) h += `<div class="pg2">${a[i]}${a[i + 1] || ''}</div>`; else h += a.map(x => `<div class="pg">${x}</div>`).join('');
     $('#print').innerHTML = h; print();
   };
@@ -198,9 +202,10 @@ let dupAll = '';
 const pic = (img, loc) => { const f = flatten(img, loc), c = document.createElement('canvas'); c.width = f.width; c.height = f.height; c.getContext('2d').putImageData(f, 0, 0); return c.toDataURL('image/jpeg', .72); };
 async function addPaper(sc, img) {
   const r = { id: uid(), ids: sc.ids, weak: sc.weak, t: Date.now() }, a = view(r), old = sid(a.sbd) && !/[?_]/.test(a.sbd) ? E.results.find(x => sid(decode(x.ids, nq()).sbd) === sid(a.sbd)) : null;
+  if (old?.omr === false) { delete old.omr; delete old.hand; delete old.seen; old.ids = sc.ids; old.weak = sc.weak; await db.putImg(old.id, pic(img, sc.loc)); await keep(); return old; }
   if (old) {
     let v = dupAll; if (!v) { const x = await ask(`<h2>SBD ${esc(a.sbd)} đã có bài chấm</h2><p>${esc(a.name)} đang có điểm ${vn(view(old).total) || 'chưa rõ'}, bài vừa quét được ${vn(a.total) || 'chưa rõ'}.</p><label class="c"><input type="checkbox" name="all">Làm giống vậy với các bài trùng sau</label><div class="row" style="margin-top:12px"><button class="pri" value="new">Thay bài cũ</button><button value="both">Giữ cả hai</button><button value="skip">Bỏ bài vừa quét</button></div>`); v = x.v || 'skip'; if (x.form.elements.all.checked) dupAll = v; }
-    if (v === 'skip') return null; if (v === 'new') { E.results = E.results.filter(x => x !== old); await db.delImg(old.id); r.tl = old.tl; }
+    if (v === 'skip') return null; if (v === 'new') { E.results = E.results.filter(x => x !== old); await db.delImg(old.id); r.tl = old.tl; r.essay = old.essay; }
   }
   E.results.push(r); await db.putImg(r.id, pic(img, sc.loc)); await keep(); return r;
 }
@@ -213,6 +218,7 @@ async function* pages(files) {
     for (let i = 1; i <= d.numPages; i++) yield [`${f.name} trang ${i}`, async () => { const g = await d.getPage(i), v0 = g.getViewport({ scale: 1 }), v = g.getViewport({ scale: 1700 / Math.min(v0.width, v0.height) }), c = document.createElement('canvas'); c.width = v.width; c.height = v.height; const x = c.getContext('2d', { willReadFrequently: true }); await g.render({ canvasContext: x, viewport: v }).promise; return x.getImageData(0, 0, c.width, c.height); }];
   }
 }
+const TL = essayModule({ $, esc, vn, toF, uid, toast, ask, sure, db, keep, view, pick, pages, sid, nq, addPaper, save, fname, get E() { return E; } });
 function tabCham(el) {
   dupAll = '';
   el.innerHTML = `${Object.keys(E.keys).length ? '' : `<div class="warn">Kỳ này chưa có đáp án nên bài quét vào chưa có điểm. <a href="#/ky/${E.id}/de">Nhập đáp án</a></div>`}
@@ -221,9 +227,9 @@ function tabCham(el) {
   const log = (t, id, bad) => { const li = document.createElement('li'); li.innerHTML = `<a href="#" ${id ? '' : 'aria-disabled="true"'}><b>${esc(t)}</b></a>`; $('a', li).onclick = e => { e.preventDefault(); const r = E.results.find(x => x.id === id); if (r) review(r, () => { const x = E.results.includes(r); $('b', li).textContent = x ? say(r) : 'Đã xoá'; }); }; if (bad) $('b', li).style.color = 'var(--bad)'; $('#log').prepend(li); };
   $('#hand').onclick = async () => { const r = { id: uid(), ids: [], weak: [], t: Date.now(), hand: true }; E.results.push(r); await review(r, () => { if (!r.ids.length) E.results = E.results.filter(x => x !== r); else if (E.results.includes(r)) log(say(r), r.id); keep(); }); };
   $('#up').onclick = async () => {
-    const fs = await pick('image/*,.pdf', true); if (!fs.length) return; stopCam(); let ok = 0, bad = 0; const b = $('#box');
-    try { for await (const [nm, get] of pages(fs)) { b.innerHTML = `<p role="status">Đang chấm ${esc(nm)}, xong ${ok} bài…</p>`; await new Promise(k => setTimeout(k)); try { const img = await get(), sc = scan(img, nq()); if (!sc) throw new Error('không thấy đủ ô vuông đen ở góc phiếu'); const r = await addPaper(sc, img); if (r) { ok++; log(say(r), r.id); } } catch (e) { bad++; log(`${nm}: ${e.message}`, null, true); } } } catch (e) { toast('Không mở được file: ' + e.message); }
-    b.innerHTML = `<p role="status">Xong ${ok} bài${bad ? `, ${bad} ảnh chưa đọc được` : ''}. <a href="#/ky/${E.id}/ket-qua">Xem bảng điểm</a></p>`;
+    const fs = await pick('image/*,.pdf', true); if (!fs.length) return; stopCam(); let ok = 0, bad = 0, tl = 0; const b = $('#box'), take = TL.intake();
+    try { for await (const [nm, get] of pages(fs)) { b.innerHTML = `<p role="status">Đang chấm ${esc(nm)}, xong ${ok} bài…</p>`; await new Promise(k => setTimeout(k)); try { const img = await get(), sc = scan(img, nq()); if (!sc) throw new Error('không thấy đủ ô vuông đen ở góc phiếu'); if (sc.type) { if (await take(img)) tl++; continue; } const x = await take(img), r = x?.r; if (r) { ok++; log(say(r), r.id); } } catch (e) { bad++; log(`${nm}: ${e.message}`, null, true); } } } catch (e) { toast('Không mở được file: ' + e.message); }
+    b.innerHTML = `<p role="status">Xong ${ok} bài${tl ? `, nhận ${tl} trang tự luận (chấm ở thẻ Tự luận)` : ''}${bad ? `, ${bad} ảnh chưa đọc được` : ''}. <a href="#/ky/${E.id}/ket-qua">Xem bảng điểm</a></p>`;
   };
   $('#cam').onclick = () => camera($('#box'), log);
 }
@@ -248,6 +254,7 @@ async function camera(box, log) {
     const img = x.getImageData(0, 0, c.width, c.height); let sc = null; try { sc = scan(img, nq()); } catch { }
     sv.setAttribute('viewBox', `0 0 ${c.width} ${c.height}`); sv.innerHTML = sc ? `<polygon points="${sc.loc.corners.map(q => q.join()).join(' ')}" fill="none" stroke="#5fe0a5" stroke-width="${c.width / 200}"/>` : '';
     if (!sc) { last = ''; if (Date.now() > hold) S.textContent = 'Đưa cả tờ phiếu vào khung, thấy đủ các ô vuông đen'; continue; }
+    if (sc.type) { S.textContent = 'Đây là giấy tự luận, thầy cô chụp ảnh rồi tải ở thẻ Tự luận'; continue; }
     if (sc.loc.unit < 3) { S.textContent = 'Đưa máy lại gần hơn'; last = ''; continue; }
     if (!sc.ids.length) { S.textContent = 'Phiếu này chưa tô ô nào'; continue; }
     const sig = sc.ids.join(); if (sig === done) { if (Date.now() > hold) S.textContent = 'Phiếu này chấm rồi, mời phiếu tiếp theo'; continue; }
@@ -285,7 +292,7 @@ async function review(r, after = () => { }, list = null) {
     dlg.innerHTML = `<div class="rev"><div class="paper">${paper(r, v, img)}${bubbles(n).map(b => `<circle class="hit" data-b="${b.id}" cx="${b.x}" cy="${b.y}" r="2.5" fill="transparent"/>`).join('')}</svg><p class="muted small" style="margin-top:8px">Bấm vào ô tròn để tô hoặc bỏ tô. Xanh là đúng, đỏ là sai, vàng là cần xem lại, vòng nét đứt là đáp án đúng.</p></div>
     <div><div class="row sp"><h2 style="margin:0">${esc(v.name || 'Chưa rõ tên')}</h2><button class="txt" data-a="close">Đóng</button></div><p class="score">${v.total === null ? '…' : vn(v.total)}</p><p>Phần I: ${vn(v.g.s1)}, Phần II: ${vn(v.g.s2)}, Phần III: ${vn(v.g.s3)}${r.tl ? ', tự luận: ' + vn(r.tl) : ''}</p>
     ${v.flags.length ? `<div class="warn">${v.flags.map(esc).join('<br>')}${r.seen ? '' : '<br><button class="txt" data-a="seen" style="margin:6px 0 0 -10px">Đã xem, bài này ổn</button>'}</div>` : ''}
-    <div class="grid" style="margin-bottom:14px"><label class="f">SBD<input data-e="sbd" inputmode="numeric" maxlength="8" value="${esc(v.sbd)}" list="ds"></label><label class="f">Mã đề<input data-e="code" inputmode="numeric" maxlength="4" value="${esc(v.code)}"></label>${v.st ? '' : `<label class="f">Họ và tên<input data-e="name" value="${esc(r.name)}"></label><label class="f">Lớp<input data-e="cls" value="${esc(r.cls)}"></label>`}<label class="f">Điểm tự luận<input data-e="tl" inputmode="decimal" value="${r.tl ? vn(r.tl) : ''}"></label></div><datalist id="ds">${E.roster.map(s => `<option value="${esc(s.sbd)}">${esc(s.name)}</option>`).join('')}</datalist>
+    <div class="grid" style="margin-bottom:14px"><label class="f">SBD<input data-e="sbd" inputmode="numeric" maxlength="8" value="${esc(v.sbd)}" list="ds"></label><label class="f">Mã đề<input data-e="code" inputmode="numeric" maxlength="4" value="${esc(v.code)}"></label>${v.st ? '' : `<label class="f">Họ và tên<input data-e="name" value="${esc(r.name)}"></label><label class="f">Lớp<input data-e="cls" value="${esc(r.cls)}"></label>`}${r.essay ? `<a href="#/ky/${E.id}/tu-luan/${r.id}">Mở bài tự luận</a>` : `<label class="f">Điểm tự luận<input data-e="tl" inputmode="decimal" value="${r.tl ? vn(r.tl) : ''}"></label>`}</div><datalist id="ds">${E.roster.map(s => `<option value="${esc(s.sbd)}">${esc(s.name)}</option>`).join('')}</datalist>
     <label class="f">Phần I<input data-e="p1" value="${esc(v.p1.map(a => a.length === 1 ? a : a ? '?' : '_').join(''))}"></label><label class="f" style="margin-top:10px">Phần II<input data-e="p2" value="${esc(v.p2.join(' '))}"></label><label class="f" style="margin-top:10px">Phần III<input data-e="p3" value="${esc(v.p3.join('; '))}"></label>
     <div class="row" style="margin-top:18px">${list ? `<button data-a="prev"${i > 0 ? '' : ' disabled'}>Bài trước</button><button data-a="next"${i < list.length - 1 ? '' : ' disabled'}>Bài sau</button>` : ''}<button class="txt del" data-a="del">Xoá bài</button></div></div></div>`;
   };
@@ -298,7 +305,7 @@ async function review(r, after = () => { }, list = null) {
       if (b) { r.ids = r.ids.includes(b) ? r.ids.filter(x => x !== b) : [...r.ids, b]; r.weak = (r.weak || []).filter(x => x !== b); keep(); const y = dlg.scrollTop; draw(); dlg.scrollTop = y; }
       if (a === 'seen') { r.seen = true; keep(); draw(); } if (a === 'close') dlg.close();
       if (a === 'prev' || a === 'next') { const nx = list[i + (a === 'next' ? 1 : -1)]; dlg.onclose = null; ok(); review(nx, after, list); }
-      if (a === 'del') { dlg.onclose = null; dlg.close(); if (await sure('Xoá bài này?', 'Bài làm và ảnh phiếu sẽ mất hẳn.')) { E.results = E.results.filter(x => x !== r); await db.delImg(r.id); await keep(); } fin(); }
+      if (a === 'del') { dlg.onclose = null; dlg.close(); if (await sure('Xoá bài này?', 'Bài làm và ảnh phiếu sẽ mất hẳn.')) { E.results = E.results.filter(x => x !== r); await TL.clearPages(r); await db.delImg(r.id); await keep(); } fin(); }
     };
     dlg.onchange = e => {
       const k = e.target.dataset.e, val = e.target.value.trim(); if (!k) return; const v = view(r);
@@ -320,26 +327,28 @@ function tabKQ(el) {
   const sc = all.filter(x => x.v.total !== null).map(x => x.v.total), avg = sc.reduce((a, b) => a + b, 0) / (sc.length || 1), bins = Array(10).fill(0); sc.forEach(s => bins[Math.min(9, Math.max(0, Math.floor(s + 1e-9)))]++); const top = Math.max(1, ...bins);
   const got = new Set(all.map(x => sid(x.v.sbd))), miss = E.roster.filter(s => !got.has(sid(s.sbd))), show = only ? all.filter(x => x.v.need) : all, Q = {};
   all.forEach(({ v }) => { if (!v.key) return; for (const q of ['p1', 'p2', 'p3']) v.g.d[q].forEach((ok, i) => { const no = v.key.map?.[q]?.[i] ?? i + 1, c = (Q[q] ??= {})[no] ??= [0, 0]; c[1]++; c[0] += Array.isArray(ok) ? ok.filter(Boolean).length / 4 : ok ? 1 : 0; }); });
+  const EQ = {}; all.forEach(({ r, v }) => { if (v.es?.done) v.es.R.qs.forEach(q => { const c = EQ['Câu ' + q.id] ??= [0, 0]; c[1] += q.max; c[0] += q.steps.reduce((a, s, i) => a + (r.essay.pts[`${q.id}.${i}`] ?? 0), 0); }); });
   const mapped = Object.values(E.keys).every(k => k.map);
   el.innerHTML = `<div class="stats"><div><b>${all.length}</b>bài đã chấm</div>${sc.length ? `<div><b>${vn(avg)}</b>điểm trung bình</div><div><b>${Math.round(sc.filter(s => s >= 5).length / sc.length * 100)}%</b>từ 5 điểm</div><div><b>${vn(Math.max(...sc))}</b>cao nhất</div><div><b>${vn(Math.min(...sc))}</b>thấp nhất</div>` : ''}</div>
-  ${need ? `<div class="warn row sp"><span><b>${need} bài cần xem lại</b> vì tô mờ, tô thừa hoặc chưa khớp SBD, mã đề.</span><button id="only">${only ? 'Hiện tất cả' : 'Chỉ hiện các bài này'}</button></div>` : ''}
-  <section><div class="row sp"><h2>Bảng điểm</h2><div class="row"><button id="xls">Tải Excel</button><button id="zip">Tải ảnh bài đã chấm</button></div></div><div class="tw"><table><thead><tr><th>SBD</th><th>Họ và tên</th><th>Lớp</th><th>Mã đề</th><th class="n">Phần I</th><th class="n">Phần II</th><th class="n">Phần III</th><th class="n">Tự luận</th><th class="n">Tổng</th><th></th></tr></thead><tbody>${show.map(({ r, v }) => `<tr class="go" tabindex="0" data-r="${r.id}"><td>${esc(v.sbd)}</td><td>${esc(v.name)}</td><td>${esc(v.cls)}</td><td>${esc(v.code)}</td><td class="n">${v.key ? vn(v.g.s1) : ''}</td><td class="n">${v.key ? vn(v.g.s2) : ''}</td><td class="n">${v.key ? vn(v.g.s3) : ''}</td><td class="n">${r.tl ? vn(r.tl) : ''}</td><td class="n"><b>${vn(v.total)}</b></td><td>${v.need ? '<span class="tag">Xem lại</span>' : ''}</td></tr>`).join('')}</tbody></table></div>
+  ${need ? `<div class="warn row sp"><span><b>${need} bài cần xem lại</b> vì tô mờ, tô thừa, chưa khớp SBD, mã đề hoặc tự luận chưa duyệt.</span><button id="only">${only ? 'Hiện tất cả' : 'Chỉ hiện các bài này'}</button></div>` : ''}
+  <section><div class="row sp"><h2>Bảng điểm</h2><div class="row"><button id="xls">Tải Excel</button><button id="zip">Tải ảnh bài đã chấm</button></div></div><div class="tw"><table><thead><tr><th>SBD</th><th>Họ và tên</th><th>Lớp</th><th>Mã đề</th><th class="n">Phần I</th><th class="n">Phần II</th><th class="n">Phần III</th><th class="n">Tự luận</th><th class="n">Tổng</th><th></th></tr></thead><tbody>${show.map(({ r, v }) => `<tr class="go" tabindex="0" data-r="${r.id}"><td>${esc(v.sbd)}</td><td>${esc(v.name)}</td><td>${esc(v.cls)}</td><td>${esc(v.code)}</td><td class="n">${v.key ? vn(v.g.s1) : ''}</td><td class="n">${v.key ? vn(v.g.s2) : ''}</td><td class="n">${v.key ? vn(v.g.s3) : ''}</td><td class="n">${r.tl || v.es?.done ? vn(r.tl || 0) : ''}</td><td class="n"><b>${vn(v.total)}</b></td><td>${v.need ? '<span class="tag">Xem lại</span>' : ''}</td></tr>`).join('')}</tbody></table></div>
   ${miss.length ? `<p style="margin-top:12px">Chưa có bài của ${miss.length} em: ${esc(miss.slice(0, 15).map(s => s.name).join(', '))}${miss.length > 15 ? '…' : '.'}</p>` : ''}</section>
   ${sc.length ? `<section><h2>Phổ điểm</h2><div class="bars" role="img" aria-label="${bins.map((b, i) => `Từ ${i} đến ${i + 1} điểm: ${b} bài`).join('; ')}">${bins.map((b, i) => `<div>${b || ''}<i style="height:${b / top * 150}px"></i><span>${i}–${i + 1}</span></div>`).join('')}</div></section>
-  <section><h2>Tỉ lệ làm đúng từng câu</h2><p class="muted">${mapped ? 'Số câu tính theo đề gốc, gộp mọi mã đề.' : 'Số câu tính theo vị trí trên phiếu. Nếu các mã đề đảo câu khác nhau thì con số này chỉ có nghĩa khi xem riêng từng mã.'} Câu dưới 40% có màu hồng.</p>${['p1', 'p2', 'p3'].filter(q => Q[q]).map(q => `<h3>${NM[q]}</h3><div class="qs" style="margin-bottom:22px">${Object.entries(Q[q]).map(([no, [a, b]]) => { const t = Math.round(a / b * 100); return `<div class="q${t < 40 ? ' lo' : ''}"><span>Câu ${no}</span><div><i style="width:${t}%"></i></div><span>${t}%</span></div>`; }).join('')}</div>`).join('')}</section>` : ''}`;
+  <section><h2>Tỉ lệ làm đúng từng câu</h2><p class="muted">${mapped ? 'Số câu tính theo đề gốc, gộp mọi mã đề.' : 'Số câu tính theo vị trí trên phiếu. Nếu các mã đề đảo câu khác nhau thì con số này chỉ có nghĩa khi xem riêng từng mã.'} Câu dưới 40% có màu hồng.</p>${Object.keys(EQ).length ? `<h3>Tự luận</h3><div class="qs" style="margin-bottom:22px">${Object.entries(EQ).sort((a, b) => a[0].localeCompare(b[0], 'vi', { numeric: true })).map(([no, [a, b]]) => { const t = Math.round(a / (b || 1) * 100); return `<div class="q${t < 40 ? ' lo' : ''}"><span>${esc(no)}</span><div><i style="width:${t}%"></i></div><span>${t}%</span></div>`; }).join('')}</div>` : ''}${['p1', 'p2', 'p3'].filter(q => Q[q]).map(q => `<h3>${NM[q]}</h3><div class="qs" style="margin-bottom:22px">${Object.entries(Q[q]).map(([no, [a, b]]) => { const t = Math.round(a / b * 100); return `<div class="q${t < 40 ? ' lo' : ''}"><span>Câu ${no}</span><div><i style="width:${t}%"></i></div><span>${t}%</span></div>`; }).join('')}</div>`).join('')}</section>` : ''}`;
   $('#only') && ($('#only').onclick = () => { only = !only; tabKQ(el); });
   el.querySelectorAll('[data-r]').forEach(t => { const go = () => { const l = show.map(x => x.r); review(l.find(x => x.id === t.dataset.r), () => el.isConnected && tabKQ(el), l); }; t.onclick = go; t.onkeydown = e => e.key === 'Enter' && go(); });
   $('#xls').onclick = async () => {
     const X = await xl(), wb = X.utils.book_new(), nr = x => x === null ? '' : Math.round(x * 100) / 100, add = (rows, nm, w) => { const ws = X.utils.aoa_to_sheet(rows); ws['!cols'] = w.map(wch => ({ wch })); X.utils.book_append_sheet(wb, ws, nm); };
-    add([['STT', 'SBD', 'Họ và tên', 'Lớp', 'Mã đề', 'Phần I', 'Phần II', 'Phần III', 'Tự luận', 'Tổng', 'Ghi chú'], ...all.map(({ r, v }, i) => [i + 1, v.sbd, v.name, v.cls, v.code, v.key ? nr(v.g.s1) : '', v.key ? nr(v.g.s2) : '', v.key ? nr(v.g.s3) : '', r.tl || '', nr(v.total), r.seen ? '' : v.flags.join('; ')]), ...miss.map((s, i) => [all.length + i + 1, s.sbd, s.name, s.cls, '', '', '', '', '', '', 'Chưa có bài'])], 'Bang diem', [5, 11, 28, 9, 8, 8, 8, 8, 8, 8, 40]);
+    add([['STT', 'SBD', 'Họ và tên', 'Lớp', 'Mã đề', 'Phần I', 'Phần II', 'Phần III', 'Tự luận', 'Tổng', 'Ghi chú'], ...all.map(({ r, v }, i) => [i + 1, v.sbd, v.name, v.cls, v.code, v.key ? nr(v.g.s1) : '', v.key ? nr(v.g.s2) : '', v.key ? nr(v.g.s3) : '', v.es?.done ? r.tl || 0 : r.tl || '', nr(v.total), r.seen ? '' : v.flags.join('; ')]), ...miss.map((s, i) => [all.length + i + 1, s.sbd, s.name, s.cls, '', '', '', '', '', '', 'Chưa có bài'])], 'Bang diem', [5, 11, 28, 9, 8, 8, 8, 8, 8, 8, 40]);
     add([['SBD', 'Họ và tên', 'Mã đề', 'Phần I', 'Phần II', 'Phần III'], ...all.map(({ v }) => [v.sbd, v.name, v.code, v.p1.map(a => a || '_').join(' '), v.p2.join(' '), v.p3.map(a => a || '_').join('; ')])], 'Bai lam', [11, 28, 8, 80, 44, 40]);
-    add([['Phần', 'Câu', 'Tỉ lệ đúng (%)'], ...['p1', 'p2', 'p3'].flatMap(q => Object.entries(Q[q] || {}).map(([no, [a, b]]) => [NM[q], +no, Math.round(a / b * 100)]))], 'Thong ke cau', [10, 8, 16]); save(new Blob([X.write(wb, { type: 'array', bookType: 'xlsx' })]), `Bang diem ${fname(E.name)}.xlsx`);
+    add([['Phần', 'Câu', 'Tỉ lệ đúng (%)'], ...['p1', 'p2', 'p3'].flatMap(q => Object.entries(Q[q] || {}).map(([no, [a, b]]) => [NM[q], +no, Math.round(a / b * 100)]))], 'Thong ke cau', [10, 8, 16]);
+    const es = all.filter(x => x.r.essay); if (es.length) { const ids = [...new Set(es.flatMap(x => x.v.es.R.qs.map(q => q.id)))]; add([['SBD', 'Họ và tên', 'Mã đề', ...ids.map(i => 'Câu ' + i), 'Tổng tự luận', 'Tình trạng', 'Lỗi', 'Nhận xét'], ...es.map(({ r, v }) => [v.sbd, v.name, v.code, ...ids.map(i => { const q = v.es.R.qs.find(q => q.id === i); return q ? nr(q.steps.reduce((a, s, k) => a + (r.essay.pts[`${i}.${k}`] ?? 0), 0)) : ''; }), v.es.sum, v.es.label, TL.order(r).map((n, k) => `${k + 1}. ${n.t}`).join('; '), r.essay.cmt])], 'Tu luan', [11, 28, 8, ...ids.map(() => 8), 12, 22, 60, 60]); } save(new Blob([X.write(wb, { type: 'array', bookType: 'xlsx' })]), `Bang diem ${fname(E.name)}.xlsx`);
   };
   $('#zip').onclick = async e => {
     const b = e.target, z = new JSZip(), used = {}; b.disabled = true;
     try { for (const [i, { r, v }] of all.entries()) { b.textContent = `Đang tạo ${i + 1}/${all.length}`; const s = paper(r, v, r.hand ? null : await db.img(r.id)).replace('viewBox="0 0 210 297"', 'viewBox="0 -24 210 321" width="1260" height="1926"') + `<rect y="-24" width="210" height="24" fill="#0d5a48"/><text x="10" y="-13.5" font-size="7" font-weight="700" fill="#fff">${esc(v.name || 'SBD ' + v.sbd)}</text><text x="10" y="-5" font-size="4.6" fill="#fff">SBD ${esc(v.sbd)}, mã đề ${esc(v.code)}. Phần I: ${vn(v.g.s1)}, Phần II: ${vn(v.g.s2)}, Phần III: ${vn(v.g.s3)}${r.tl ? ', tự luận: ' + vn(r.tl) : ''}</text><text x="200" y="-7" text-anchor="end" font-size="15" font-weight="700" fill="#fff">${vn(v.total)}</text></svg>`;
       const im = new Image(), u = URL.createObjectURL(new Blob([s], { type: 'image/svg+xml' })); im.src = u; await im.decode(); const c = document.createElement('canvas'); c.width = 1080; c.height = 1651; const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, 1080, 1651); x.drawImage(im, 0, 0, 1080, 1651); URL.revokeObjectURL(u);
-      let nm = fname(`${v.sbd.replace(/[?_]/g, '') || 'Khong ro SBD'} ${v.name}`); used[nm] = (used[nm] || 0) + 1; if (used[nm] > 1) nm += ' ' + used[nm]; z.file(nm + '.jpg', await new Promise(k => c.toBlob(k, 'image/jpeg', .82))); }
+      let nm = fname(`${v.sbd.replace(/[?_]/g, '') || 'Khong ro SBD'} ${v.name}`); used[nm] = (used[nm] || 0) + 1; if (used[nm] > 1) nm += ' ' + used[nm]; if (r.essay) for (const [k, q] of (await TL.render(r)).entries()) z.file(`${nm} tu luan ${k + 1}.jpg`, await new Promise(t => q.toBlob(t, 'image/jpeg', .85))); if (r.omr === false) continue; z.file(nm + '.jpg', await new Promise(k => c.toBlob(k, 'image/jpeg', .82))); }
       save(await z.generateAsync({ type: 'blob' }), `Bai da cham ${fname(E.name)}.zip`); } catch (err) { toast('Chưa tạo được ảnh: ' + err.message); }
     b.disabled = false; b.textContent = 'Tải ảnh bài đã chấm';
   };
@@ -347,7 +356,7 @@ function tabKQ(el) {
 
 /* ---------- hướng dẫn ---------- */
 function guide() {
-  main.innerHTML = `<h1>Hướng dẫn</h1><p>Làm lần lượt bốn thẻ trong mỗi kỳ: Đề và đáp án, In phiếu, Chấm bài, Kết quả.</p>
+  main.innerHTML = `<h1>Hướng dẫn</h1><p>Làm lần lượt các thẻ trong mỗi kỳ: Đề và đáp án, In phiếu, Chấm bài, Tự luận (nếu có), Kết quả.</p>
   <section><h2>Soạn đề Word</h2><pre>PHẦN I. Câu trắc nghiệm nhiều phương án
 Câu 1. Nội dung câu hỏi
 A. …    B. …    <u>C.</u> …    D. …          gạch chân hoặc tô đỏ chữ cái đúng
@@ -373,7 +382,8 @@ Question 2. A. …    B. …    C. …    <u>D.</u> …</pre>
   <section><h2>Soạn đề LaTeX</h2><p>Dùng gói ex_test: mỗi câu trong môi trường ex, với \\choice, \\choiceTF, \\shortans và \\True ở phương án đúng. Hình TikZ và lời giải được giữ nguyên.</p></section>
   <section><h2>In và tô phiếu</h2><p>In tỉ lệ 100%. Các ô vuông đen phải còn nguyên. Học sinh tô kín ô bằng bút chì 2B, tẩy sạch khi sửa.</p></section>
   <section><h2>Chấm</h2><p>Bằng điện thoại: mở trang này bằng Chrome hoặc Safari, vào thẻ Chấm bài, bấm Mở camera và đưa cả tờ phiếu vào khung. Máy tự chấm khi giữ yên. Bằng máy scan: quét 200 dpi trở lên rồi tải cả file PDF.</p><p>Bài có ô tô mờ, tô thừa hoặc SBD lạ được đánh dấu “Xem lại”. Thầy cô mở bài đó, bấm thẳng vào ô tròn để sửa.</p></section>
-  <section><h2>Dữ liệu nằm ở đâu</h2><p>Mọi thứ lưu trong trình duyệt của máy đang dùng, không gửi đi đâu. Vì vậy điện thoại và máy tính không tự thấy dữ liệu của nhau. Muốn chuyển, bấm “Sao lưu ra file” ở máy này rồi “Khôi phục từ file” ở máy kia. Xoá dữ liệu trình duyệt là mất kỳ kiểm tra, nên sao lưu sau mỗi đợt chấm.</p></section>`;
+  <section><h2>Chấm tự luận</h2><p>Vào thẻ Tự luận, nhập barem theo mẫu, rồi tải ảnh hoặc PDF bài làm. Dùng giấy làm bài in từ thẻ In phiếu thì trang tự ghép đúng em theo SBD. Giấy thường vẫn dùng được, chỉ cần xếp ảnh theo thứ tự.</p><p>Khi chấm, kéo trên ảnh để khoanh chỗ sai, bấm điểm cho từng ý, ghi nhận xét rồi bấm Duyệt. Lỗi được đánh số từ trên xuống, ghi chú nằm ở lề phải khi tải ảnh bài chấm.</p><p>AI chấm nháp là phần tuỳ chọn. AI hay sai nhất ở khâu đọc chữ viết tay, nên ý nào nó phân vân hoặc hai lượt chấm lệch nhau thì để trống chờ thầy cô quyết. Bài chưa duyệt thì chưa có tổng điểm.</p></section>
+  <section><h2>Dữ liệu nằm ở đâu</h2><p>Mọi thứ lưu trong trình duyệt của máy đang dùng, không gửi đi đâu, trừ khi thầy cô bật AI chấm nháp: lúc đó ảnh bài tự luận và barem được gửi tới Google. Vì vậy điện thoại và máy tính không tự thấy dữ liệu của nhau. Muốn chuyển, bấm “Sao lưu ra file” ở máy này rồi “Khôi phục từ file” ở máy kia. Xoá dữ liệu trình duyệt là mất kỳ kiểm tra, nên sao lưu sau mỗi đợt chấm.</p></section>`;
 }
 
 route(); navigator.storage?.persist?.();
