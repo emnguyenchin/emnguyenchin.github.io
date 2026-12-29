@@ -57,7 +57,7 @@ async function home() {
   <p style="margin-top:20px">Đã có đề và đáp án sẵn, chỉ cần chấm? <button class="txt" id="blank">Tạo kỳ và nhập đáp án</button></p></div>
   <div><h2>Kỳ kiểm tra của tôi</h2>${all.length ? `<ul class="exams">${all.map(e => `<li><a href="#/ky/${e.id}/${e.results.length ? 'ket-qua' : 'de'}"><b>${esc(e.name)}</b><span class="muted small">${esc(e.date)}, ${Object.keys(e.keys).length} mã đề, ${e.results.length} bài đã chấm</span></a><button class="txt del" data-x="${e.id}" aria-label="Xoá ${esc(e.name)}">Xoá</button></li>`).join('')}</ul>` : '<p class="muted">Chưa có kỳ nào. Chọn file đề ở bên để tạo kỳ đầu tiên.</p>'}
   <div class="row" style="margin-top:16px"><button class="txt" id="bk"${all.length ? '' : ' disabled'}>Sao lưu ra file</button><button class="txt" id="rs">Khôi phục từ file</button></div></div></div>`;
-  const load = async f => { if (!f) return; try { const s = await readSrc(f); E = newExam(f.name.replace(/\.\w+$/, '')); src.set(E.id, s); await keep(); location.hash = `#/ky/${E.id}/de`; } catch (e) { toast(e.message); } };
+  const load = async f => { if (!f) return; try { const s = await readSrc(f); E = newExam(f.name.replace(/\.\w+$/, '')); if (s.eng) E.subject = 'Tiếng Anh'; src.set(E.id, s); await keep(); location.hash = `#/ky/${E.id}/de`; } catch (e) { toast(e.message); } };
   $('#open').onclick = async () => load((await pick('.docx,.tex'))[0]);
   const d = $('#drop'); d.ondragover = e => { e.preventDefault(); d.classList.add('on'); }; d.ondragleave = () => d.classList.remove('on'); d.ondrop = e => { e.preventDefault(); d.classList.remove('on'); load(e.dataTransfer.files[0]); };
   $('#blank').onclick = async () => { E = newExam(); await keep(); location.hash = `#/ky/${E.id}/de`; };
@@ -67,7 +67,7 @@ async function home() {
 }
 
 async function readSrc(f) {
-  if (/\.docx$/i.test(f.name)) return { name: f.name, m: await openWord(await f.arrayBuffer()), over: {} };
+  if (/\.docx$/i.test(f.name)) { const m = await openWord(await f.arrayBuffer()); return { name: f.name, m, eng: m.english, over: {} }; }
   if (/\.tex$/i.test(f.name)) return { name: f.name, m: openTex(await f.text()), over: {} };
   throw new Error(/\.doc$/i.test(f.name) ? 'File .doc đời cũ: mở bằng Word rồi lưu lại thành .docx' : 'Chỉ nhận file .docx hoặc .tex');
 }
@@ -124,22 +124,26 @@ function keyBook(X, keys = E.keys) {
   if (cs.some(c => keys[c].map)) { const r2 = [['Phần', 'Câu trong mã đề', ...cs.map(c => `${c}: câu gốc`)]]; for (const [p, t] of [['p1', 'I'], ['p2', 'II'], ['p3', 'III']]) for (let i = 0; i < n[p]; i++) r2.push([t, i + 1, ...cs.map(c => keys[c].map?.[p][i] ?? '')]); X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(r2), 'Doi chieu cau goc'); }
   return wb;
 }
-const o = { n: 4, start: 1001, step: 1, q: true, a: true, bal: true };
+const o = { n: 4, start: 1001, step: 1, q: true, a: true, bal: true, sec: true, rq: false };
+const KIND = { cloze: ['Điền chỗ trống', 'giữ thứ tự câu theo đoạn văn'], cloze0: ['Điền chỗ trống', 'giữ thứ tự câu theo đoạn văn'], arrange: ['Sắp xếp câu', 'đảo câu'], reading: ['Đọc hiểu', ''], single: ['Câu rời', 'đảo câu'] };
 function mixer(box, s, el) {
-  const mode = (o.q ? 1 : 0) + (o.a ? 2 : 0), qs = s.m.analyse(mode); qs.forEach((q, i) => { if (s.over[i] !== undefined) q.ans = s.over[i]; });
-  const c = { p1: 0, p2: 0, p3: 0, tl: 0 }; qs.forEach(q => q.no = ++c[q.type]); const w = warnings(qs);
-  const part = p => c[p] ? `<h3>${NM[p]}</h3><div class="ans${p === 'p1' ? '' : ' w'}" style="margin-bottom:18px">${qs.map((q, i) => q.type === p ? `<label><span>${q.no}</span><input data-i="${i}" value="${esc(q.ans)}"${q.ans ? '' : ' class="no"'}></label>` : '').join('')}</div>` : '';
+  const mode = { mode: (o.q ? 1 : 0) + (o.a ? 2 : 0), eng: s.eng, sec: o.sec, rq: o.rq }, qs = s.m.analyse(mode); qs.forEach((q, i) => { if (s.over[i] !== undefined) q.ans = s.over[i]; });
+  const c = { p1: 0, p2: 0, p3: 0, tl: 0 }; qs.forEach(q => q.no = ++c[q.type]); const w = warnings(qs, s.eng);
+  const how = x => x.essay ? 'giữ nguyên' : [x.qs.some(q => q.order) ? 'đảo câu' : x.kind.startsWith('cloze') ? KIND.cloze[1] : 'giữ thứ tự câu', x.qs.some(q => q.opts) ? 'đảo phương án' : '', x.qs.some(q => q.move) ? 'đổi chỗ cả bài' : ''].filter(Boolean).join(', ');
+  const part = p => c[p] ? `<h3>${s.eng ? 'Trắc nghiệm' : NM[p]}</h3><div class="ans${p === 'p1' ? '' : ' w'}" style="margin-bottom:18px">${qs.map((q, i) => q.type === p ? `<label><span>${q.no}</span><input data-i="${i}" value="${esc(q.ans)}"${q.ans ? '' : ' class="no"'}></label>` : '').join('')}</div>` : '';
   box.innerHTML = `<div class="row sp"><h2>Đọc từ ${esc(s.name)}</h2><button class="txt" id="other">Chọn file khác</button></div>
-  ${qs.length ? `<p>Tìm thấy ${['p1', 'p2', 'p3', 'tl'].filter(k => c[k]).map(k => `${NM[k]} ${c[k]} câu`).join(', ')}.</p>` : '<div class="warn">Không tìm thấy câu hỏi nào. File Word cần gõ tay “Câu 1.”, không dùng đánh số tự động. File LaTeX cần môi trường ex.</div>'}
+  ${s.m.kind === 'docx' ? `<div class="row" role="radiogroup" aria-label="Kiểu đề" style="gap:4px 28px;margin-bottom:10px"><b>Kiểu đề</b><label class="c"><input type="radio" name="eng" value=""${s.eng ? '' : ' checked'}>Toán và các môn khác</label><label class="c"><input type="radio" name="eng" value="1"${s.eng ? ' checked' : ''}>Tiếng Anh</label></div>` : ''}
+  ${qs.length ? `<p>Tìm thấy ${['p1', 'p2', 'p3', 'tl'].filter(k => c[k]).map(k => `${s.eng && k === 'p1' ? 'trắc nghiệm' : NM[k]} ${c[k]} câu`).join(', ')}.</p>${s.eng ? `<div class="tw" style="margin-bottom:18px"><table><thead><tr><th>Bài</th><th>Dạng</th><th>Câu</th><th>Cách trộn</th></tr></thead><tbody>${qs.secs.map((x, i) => `<tr><td>${i + 1}</td><td>${x.essay ? 'Tự luận' : KIND[x.kind][0]}</td><td>${x.lo === x.hi ? x.lo : `${x.lo} đến ${x.hi}`}</td><td>${how(x)}</td></tr>`).join('')}</tbody></table></div>` : ''}` : '<div class="warn">Không tìm thấy câu hỏi nào. File Word cần gõ tay “Câu 1.” hoặc “Question 1.”, không dùng đánh số tự động. File LaTeX cần môi trường ex.</div>'}
   ${w.length ? `<div class="warn"><b>Thầy cô xem lại ${w.length} chỗ</b><ul>${w.slice(0, 12).map(x => `<li>${esc(x)}</li>`).join('')}${w.length > 12 ? `<li>và ${w.length - 12} chỗ khác</li>` : ''}</ul></div>` : ''}
   <details${w.length ? ' open' : ''} style="margin-bottom:20px"><summary style="cursor:pointer;font-weight:600;padding:8px 0">Đáp án đề gốc, sửa được ngay tại đây</summary>${part('p1')}${part('p2')}${part('p3')}</details>
   <div class="grid"><label class="f">Số mã đề<input type="number" id="n" min="1" max="24" value="${o.n}"></label><label class="f">Mã đầu tiên<input type="number" id="start" min="0" max="9999" value="${o.start}"></label><label class="f">Bước nhảy<input type="number" id="step" min="1" max="100" value="${o.step}"></label></div>
-  <div class="row" style="margin:12px 0 18px;gap:6px 28px"><label class="c"><input type="checkbox" id="q"${o.q ? ' checked' : ''}>Đảo thứ tự câu</label><label class="c"><input type="checkbox" id="a"${o.a ? ' checked' : ''}>Đảo phương án và ý a, b, c, d</label><label class="c"><input type="checkbox" id="bal"${o.bal ? ' checked' : ''}>Chia đều đáp án A, B, C, D</label></div>
+  <div class="row" style="margin:12px 0 18px;gap:6px 28px"><label class="c"><input type="checkbox" id="q"${o.q ? ' checked' : ''}>${s.eng ? 'Đảo câu rời và câu sắp xếp' : 'Đảo thứ tự câu'}</label>${s.eng ? `<label class="c"><input type="checkbox" id="rq"${o.rq ? ' checked' : ''}>Đảo câu trong bài đọc hiểu</label><label class="c"><input type="checkbox" id="sec"${o.sec ? ' checked' : ''}>Đổi chỗ các bài, đoạn văn đi cùng câu hỏi</label>` : ''}<label class="c"><input type="checkbox" id="a"${o.a ? ' checked' : ''}>${s.eng ? 'Đảo phương án' : 'Đảo phương án và ý a, b, c, d'}</label><label class="c"><input type="checkbox" id="bal"${o.bal ? ' checked' : ''}>Chia đều đáp án A, B, C, D</label></div>
   <button class="pri" id="go"${qs.length ? '' : ' disabled'}>Trộn và tải trọn bộ</button>`;
   $('#other').onclick = () => { src.delete(E.id); tabDe(el); };
   for (const k of ['n', 'start', 'step']) $('#' + k).onchange = e => o[k] = Math.min(+e.target.max, Math.max(+e.target.min, Math.round(+e.target.value) || 0));
-  for (const k of ['q', 'a', 'bal']) $('#' + k).onchange = e => { o[k] = e.target.checked; if (k !== 'bal') mixer(box, s, el); };
-  box.querySelectorAll('.ans input').forEach(i => i.onchange = () => { const q = qs[i.dataset.i], v = i.value.trim().toUpperCase(); const r = q.type === 'p1' ? (/^[A-D]$/.test(v) ? v : '') : q.type === 'p2' ? (/^[ĐDS]{4}$/.test(v) ? v.replace(/D/g, 'Đ') : '') : normNum(v); s.over[i.dataset.i] = r; if (!r) toast(q.type === 'p2' ? 'Cần đúng 4 chữ Đ hoặc S' : 'Đáp án chưa đúng dạng'); const open = $('details', box).open; mixer(box, s, el); $('details', box).open = open; });
+  box.querySelectorAll('[name=eng]').forEach(x => x.onchange = () => { s.eng = !!x.value; s.over = {}; if (['Toán', 'Tiếng Anh'].includes(E.subject)) { E.subject = s.eng ? 'Tiếng Anh' : 'Toán'; keep(); } mixer(box, s, el); });
+  for (const k of ['q', 'a', 'bal', ...(s.eng ? ['rq', 'sec'] : [])]) $('#' + k).onchange = e => { o[k] = e.target.checked; if (k !== 'bal') mixer(box, s, el); };
+  box.querySelectorAll('.ans input').forEach(i => i.onchange = () => { const q = qs[i.dataset.i], v = i.value.trim().toUpperCase(); const r = q.type === 'p1' ? (/^[A-D]$/.test(v) && 'ABCD'.indexOf(v) < (q.n || 4) ? v : '') : q.type === 'p2' ? (/^[ĐDS]{4}$/.test(v) ? v.replace(/D/g, 'Đ') : '') : normNum(v); s.over[i.dataset.i] = r; if (!r) toast(q.type === 'p2' ? 'Cần đúng 4 chữ Đ hoặc S' : 'Đáp án chưa đúng dạng'); const open = $('details', box).open; mixer(box, s, el); $('details', box).open = open; });
   $('#go').onclick = async e => {
     const cs = Array.from({ length: o.n }, (_, i) => String(o.start + i * o.step)); if (cs.some(x => x.length > 4)) return toast('Mã đề tối đa 4 chữ số');
     if (Object.keys(E.keys).length && E.results.length && !(await sure('Thay đáp án cũ?', 'Kỳ này đã có bài chấm. Trộn lại sẽ bỏ đáp án của các mã cũ, điểm các bài đã chấm có thể đổi.'))) return;
@@ -357,8 +361,15 @@ PHẦN III. Câu trả lời ngắn
 Câu 1. Nội dung câu hỏi
 Đáp án: 2,35                          tối đa 4 ký tự</pre>
   <p>Có thể thay gạch chân bằng một dòng <b>Đáp án: C</b> hoặc <b>Đáp án: ĐSSĐ</b>. Phần sau chữ “Lời giải” chỉ xuất hiện trong bản có đáp án. Bảng đáp án đặt sau chữ HẾT cũng được đọc, và luôn bị bỏ khỏi đề học sinh. Số câu phải gõ tay, không dùng đánh số tự động của Word.</p>
-  <p>Muốn khoá riêng một nhóm câu, đặt trên một dòng trước nhóm đó: <b>&lt;g0&gt;</b> giữ nguyên hết, <b>&lt;g1&gt;</b> chỉ đảo câu, <b>&lt;g2&gt;</b> chỉ đảo phương án, <b>&lt;g3&gt;</b> đảo cả hai. Câu hỏi chùm chung một đoạn dẫn thì dùng &lt;g0&gt; hoặc &lt;g2&gt;.</p>
+  <p>Muốn khoá riêng một nhóm câu, đặt trên một dòng trước nhóm đó: <b>&lt;g0&gt;</b> giữ nguyên hết, <b>&lt;g1&gt;</b> chỉ đảo câu, <b>&lt;g2&gt;</b> chỉ đảo phương án, <b>&lt;g3&gt;</b> đảo cả hai. Môn khác Tiếng Anh có câu hỏi chung một đoạn dẫn thì dùng &lt;g0&gt; hoặc &lt;g2&gt;.</p>
   <p>Chỗ ghi “Mã đề: ....” trong đề, đầu trang hay chân trang được điền tự động.</p></section>
+  <section><h2>Soạn đề Tiếng Anh</h2><pre>Read the following announcement and mark the letter A, B, C, or D … from 1 to 6.
+Đoạn văn có chỗ trống (1) ______ và (2) ______ …
+Question 1. A. …    <u>B.</u> …    C. …    D. …
+Question 2. A. …    B. …    C. …    <u>D.</u> …</pre>
+  <p>Trang tự nhận ra đề Tiếng Anh rồi chia thành từng bài theo lời dẫn. Đoạn văn luôn đi cùng câu hỏi của nó. Khi đổi chỗ các bài, số câu, số trong chỗ trống và dòng “from 1 to 6” được sửa theo.</p>
+  <p>Câu điền chỗ trống không bị đảo thứ tự. Câu phát âm, trọng âm, ngữ pháp và câu sắp xếp được đảo tự do. Phương án kiểu [I], [II], [III], [IV], Paragraph 1 hay True, False giữ nguyên thứ tự.</p>
+  <p>Các bài chỉ đổi chỗ trong cùng một PART hoặc PHẦN. Muốn giữ một bài đứng yên, đặt dòng <b>&lt;#g3&gt;</b> trước lời dẫn của nó. Tiếng Anh chỉ trộn từ file Word, phần viết tự luận để ở cuối đề.</p></section>
   <section><h2>Soạn đề LaTeX</h2><p>Dùng gói ex_test: mỗi câu trong môi trường ex, với \\choice, \\choiceTF, \\shortans và \\True ở phương án đúng. Hình TikZ và lời giải được giữ nguyên.</p></section>
   <section><h2>In và tô phiếu</h2><p>In tỉ lệ 100%. Các ô vuông đen phải còn nguyên. Học sinh tô kín ô bằng bút chì 2B, tẩy sạch khi sửa.</p></section>
   <section><h2>Chấm</h2><p>Bằng điện thoại: mở trang này bằng Chrome hoặc Safari, vào thẻ Chấm bài, bấm Mở camera và đưa cả tờ phiếu vào khung. Máy tự chấm khi giữ yên. Bằng máy scan: quét 200 dpi trở lên rồi tải cả file PDF.</p><p>Bài có ô tô mờ, tô thừa hoặc SBD lạ được đánh dấu “Xem lại”. Thầy cô mở bài đó, bấm thẳng vào ô tròn để sửa.</p></section>
