@@ -1,5 +1,6 @@
 // Chấm tự luận: barem, gom trang theo học sinh, chấm trên ảnh, AI chấm nháp (Gemini) rồi giáo viên duyệt
 import { decode, encode } from './sheet.js';
+import { RELAY as RELAY0 } from './config.js';
 import { scan, paperQuad, warp } from './omr.js';
 
 export default function (C) {
@@ -67,13 +68,15 @@ export default function (C) {
 
   /* ---------- AI (Gemini, khoá riêng của giáo viên) ---------- */
   const LS = { get: (k, d) => { try { return localStorage.getItem('hcb-' + k) ?? d; } catch { return d; } }, set: (k, v) => { try { v === null ? localStorage.removeItem('hcb-' + k) : localStorage.setItem('hcb-' + k, v); } catch { } } };
+  const RELAY = globalThis.HCB_RELAY || RELAY0, own = () => !!LS.get('key', ''), hasAI = () => own() || !!RELAY;
   const API = 'https://generativelanguage.googleapis.com/v1beta/', DEF = 'gemini-flash-latest';
   async function call(parts, schema, say = () => { }) {
-    const key = LS.get('key', ''), model = LS.get('model', DEF); if (!key) throw new Error('Chưa có khoá Gemini');
+    const key = LS.get('key', ''), model = LS.get('model', DEF); if (!hasAI()) throw new Error('AI tự động chưa bật');
     for (let t = 0; ; t++) {
-      let res; try { res = await fetch(`${API}models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: schema ? { responseMimeType: 'application/json', responseSchema: schema } : {} }) }); } catch { throw new Error('Không kết nối được tới Google, kiểm tra mạng'); }
-      if ((res.status === 429 || res.status >= 500) && t < 3) { const s = [15, 35, 60][t]; say(`Google đang giới hạn lượt gọi, chờ ${s} giây…`); await new Promise(k => setTimeout(k, C.fast ? 5 : s * 1000)); continue; }
-      const j = await res.json().catch(() => ({}));
+      let res, j; try { if (!own()) { const x = await fetch(RELAY, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ma: LS.get('code', ''), parts, schema }) }), y = await x.json(); res = { ok: y.status === 200, status: y.status }; j = y.body || {}; } else res = await fetch(`${API}models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: schema ? { responseMimeType: 'application/json', responseSchema: schema } : {} }) }); } catch { throw new Error('Không kết nối được tới Google, kiểm tra mạng'); }
+      if ((res.status === 429 || res.status >= 500) && t < 3 && !/hết lượt|chưa có khoá/i.test(j?.error?.message || '')) { const s = [15, 35, 60][t]; say(`Google đang giới hạn lượt gọi, chờ ${s} giây…`); await new Promise(k => setTimeout(k, C.fast ? 5 : s * 1000)); continue; }
+      j ??= await res.json().catch(() => ({}));
+      if (!res.ok && !own() && /mã dùng chung|hết lượt|chưa có khoá/i.test(j.error?.message || '')) throw new Error(j.error.message);
       if (!res.ok) throw new Error(res.status === 429 ? 'Hết lượt miễn phí hôm nay hoặc gọi quá nhanh, thử lại sau' : res.status === 404 ? `Không có mô hình ${model}, bấm Kiểm tra khoá để chọn lại` : /API key/i.test(j.error?.message || '') || [401, 403].includes(res.status) ? 'Khoá Gemini không dùng được' : 'Google báo lỗi: ' + (j.error?.message || res.status).slice(0, 140));
       const c = j.candidates?.[0], s = (c?.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join(''); if (!s) throw new Error('AI không trả lời bài này' + (c?.finishReason ? ` (${c.finishReason})` : ''));
       if (!schema) return s; try { return JSON.parse(s); } catch { if (t < 1) continue; throw new Error('AI trả lời sai định dạng, thử lại'); }
@@ -109,6 +112,10 @@ CÁCH CHẤM
     const imgs = []; for (const [i, p] of r.essay.pages.entries()) imgs.push({ inlineData: { mimeType: 'image/jpeg', data: b64(await masked(p, i === 0)) } });
     const parts = [{ text: PROMPT(R, C.E.subject, imgs.length) }, ...imgs], N = LS.get('pass', '2') === '1' ? 1 : 2, out = [];
     for (let k = 0; k < N; k++) { say(N > 1 ? `AI đang chấm lượt ${k + 1}/${N}…` : 'AI đang chấm…'); out.push(await call(parts, SCHEMA, say)); }
+    await applyAI(r, out);
+  }
+  async function applyAI(r, out) {
+    const S = stepsOf(rubric(r));
     const nk = s => String(s).toLowerCase().replace(/câu|bài|[\s().:]/g, ''), pts = {}, why = {};
     for (const s of S) {
       const [q, i] = [s.q, +s.k.split('.')[1] + 1], g = out.map(x => (x.steps || []).find(t => nk(t.cau) === q && +t.y === i)), v = g.map(t => t ? SNAP(t.diem, s.p) : null);
@@ -119,10 +126,26 @@ CÁCH CHẤM
     const notes = (out[0].loi || []).filter(e => Array.isArray(e.box_2d) && e.box_2d.length === 4 && r.essay.pages[e.trang - 1]).map(e => { const [a, b, c, d] = e.box_2d.map(x => Math.min(1000, Math.max(0, x)) / 1000); return { id: uid(), p: r.essay.pages[e.trang - 1].id, k: 'o', x: Math.min(b, d), y: Math.min(a, c), w: Math.max(.01, Math.abs(d - b)), h: Math.max(.008, Math.abs(c - a)), v: e.chac_chan === false ? 'ngo' : 'sai', t: (e.cau ? `Câu ${nk(e.cau)}: ` : '') + (e.ly_do || ''), ai: true }; });
     Object.assign(r.essay, { pts, why, notes: [...r.essay.notes.filter(x => !x.ai), ...notes], cmt: out[0].nhan_xet || r.essay.cmt, ai: true, done: false }); await sync(r);
   }
+  // Không cần khoá: thầy cô tự dán lời nhắc và ảnh vào ứng dụng AI đang dùng, rồi dán câu trả lời về
+  const MANUAL = `
+
+Trả lời DUY NHẤT một khối JSON đúng mẫu sau, không thêm chữ nào ngoài khối đó:
+{"steps":[{"cau":"1a","y":1,"doc_duoc":"...","diem":0.25,"chac_chan":true,"ly_do":"..."}],"loi":[{"cau":"1a","trang":1,"box_2d":[0,0,0,0],"ly_do":"...","chac_chan":true}],"nhan_xet":"..."}`;
+  async function manual(r) {
+    const R = rubric(r), text = PROMPT(R, C.E.subject, r.essay.pages.length) + MANUAL, ps = ask(`<h2>Chấm bằng ứng dụng AI của thầy cô</h2><p>Dùng Gemini, ChatGPT hoặc Claude đang có sẵn trên máy, không cần khoá.</p>
+    <ol style="padding-left:22px;margin:0 0 14px"><li style="margin-bottom:10px"><button type="button" id="m1">Tải ${r.essay.pages.length} ảnh bài làm</button></li><li style="margin-bottom:10px"><button type="button" id="m2">Chép lời nhắc</button></li><li>Mở ứng dụng AI, tạo cuộc trò chuyện mới, dán lời nhắc, đính kèm ảnh theo đúng thứ tự trang rồi gửi.</li><li>Chép nguyên câu trả lời, dán vào ô dưới đây.</li></ol>
+    <label class="f">Câu trả lời của AI<textarea id="m3" rows="6"></textarea></label><p id="m4" role="status" class="small" style="margin:8px 0;color:var(--bad)"></p><div class="row"><button type="button" class="pri" id="m5">Nạp kết quả</button><button value="">Đóng</button></div><p class="muted small" style="margin:12px 0 0">Ảnh tải về đã che họ tên, SBD ở đầu phiếu in từ trang này. Với giấy thường chỉ che ${esc(LS.get('mask', '12'))}% phía trên trang đầu, thầy cô xem lại ảnh trước khi gửi.</p>`);
+    $('#m1').onclick = async () => { for (const [i, p] of r.essay.pages.entries()) { C.save(await (await fetch(await masked(p, i === 0))).blob(), `trang ${i + 1}.jpg`); await new Promise(k => setTimeout(k, 350)); } };
+    $('#m2').onclick = async e => { try { await navigator.clipboard.writeText(text); e.target.textContent = 'Đã chép lời nhắc'; } catch { const t = $('#m3'); t.value = text; t.select(); $('#m4').textContent = 'Trình duyệt chặn chép tự động. Lời nhắc đang nằm ở ô trên, thầy cô chép tay rồi xoá đi.'; } };
+    let ok = false; $('#m5').onclick = async () => {
+      const v = $('#m3').value, a = v.indexOf('{'), b = v.lastIndexOf('}'); let j; try { j = JSON.parse(v.slice(a, b + 1).replace(/[\u201c\u201d]/g, '"')); if (!Array.isArray(j.steps) || !j.steps.length) throw 0; } catch { $('#m4').textContent = 'Chưa đọc được. Chép trọn khối bắt đầu bằng { và kết thúc bằng }, hoặc nhắn AI: “Chỉ trả lời bằng JSON đúng mẫu”.'; return; }
+      await applyAI(r, [j]); ok = true; $('#dlg').close();
+    }; await ps; return ok;
+  }
   async function consent() {
-    if (!LS.get('key', '')) { toast('Nhập khoá Gemini ở mục AI chấm nháp trước'); return false; } if (LS.get('ok', '')) return true;
-    const { v } = await ask(`<h2>Gửi ảnh bài làm cho Google</h2><p>Để AI chấm nháp, trang gửi ảnh bài làm và barem tới Gemini của Google bằng khoá của thầy cô. Họ tên, SBD ở đầu phiếu in từ trang này được che trước khi gửi. Với giấy thường, trang chỉ che ${esc(LS.get('mask', '12'))}% phía trên trang đầu, tên viết chỗ khác vẫn lọt.</p><p>Với gói miễn phí, Google được dùng nội dung gửi lên để cải thiện sản phẩm. Thầy cô cân nhắc và theo quy định của trường về dữ liệu học sinh.</p><div class="row"><button class="pri" value="ok">Đồng ý gửi</button><button value="">Không gửi</button></div>`);
-    if (v === 'ok') LS.set('ok', '1'); return v === 'ok';
+    if (!hasAI()) { toast('AI tự động chưa bật, thầy cô dùng nút Chấm bằng ứng dụng AI'); return false; } const ck = own() ? 'ok' : 'okr'; if (LS.get(ck, '')) return true;
+    const { v } = await ask(`<h2>Gửi ảnh bài làm cho Google</h2><p>Để AI chấm nháp, trang gửi ảnh bài làm và barem tới Gemini của Google ${own() ? 'bằng khoá của thầy cô' : 'qua trạm AI dùng chung của trang (chạy trên tài khoản Google của Thầy Nguyễn Chín Em)'}. Họ tên, SBD ở đầu phiếu in từ trang này được che trước khi gửi. Với giấy thường, trang chỉ che ${esc(LS.get('mask', '12'))}% phía trên trang đầu, tên viết chỗ khác vẫn lọt.</p><p>Với gói miễn phí, Google được dùng nội dung gửi lên để cải thiện sản phẩm. Thầy cô cân nhắc và theo quy định của trường về dữ liệu học sinh.</p><div class="row"><button class="pri" value="ok">Đồng ý gửi</button><button value="">Không gửi</button></div>`);
+    if (v === 'ok') LS.set(ck, '1'); return v === 'ok';
   }
 
   /* ---------- màn hình danh sách ---------- */
@@ -138,13 +161,17 @@ CÁCH CHẤM
     <div id="pl" hidden><div class="grid" style="max-width:520px"><label class="f">Mỗi em mấy trang<input type="number" id="per" min="1" max="12" value="2"></label></div><label class="c"><input type="checkbox" id="ro"${C.E.roster.length ? ' checked' : ' disabled'}>Bài xếp đúng thứ tự danh sách lớp</label></div>
     <p class="muted small" id="mh">Trang có SBD tô sẵn tự về đúng em. Mặt sau và giấy thường được nối vào em ở ngay trang trước, nên xếp ảnh đúng thứ tự.</p>
     <div class="row"><button class="pri" id="up">Tải ảnh hoặc PDF</button><a href="#/ky/${C.E.id}/phieu">In giấy làm bài tự luận</a></div><p id="st" role="status" style="margin-top:12px"></p>
-    ${L.length ? `<div class="row sp" style="margin-top:18px"><p style="margin:0">${L.length} bài, ${L.length - wait.length} bài đã duyệt.</p>${has && un.length ? `<button id="aiall">AI chấm nháp ${un.length} bài chưa chấm</button>` : ''}</div>
+    ${L.length ? `<div class="row sp" style="margin-top:18px"><p style="margin:0">${L.length} bài, ${L.length - wait.length} bài đã duyệt.</p>${has && un.length && hasAI() ? `<button id="aiall">AI chấm nháp ${un.length} bài chưa chấm</button>` : ''}</div>
     <div class="tw"><table><thead><tr><th>SBD</th><th>Họ và tên</th><th>Mã đề</th><th class="n">Số trang</th><th class="n">Điểm tự luận</th><th>Tình trạng</th></tr></thead><tbody>${L.map(r => { const v = view(r), s = state(r), d = Object.values(r.essay.why || {}).filter(w => w.doubt).length; return `<tr class="go" tabindex="0" data-r="${r.id}"><td>${esc(v.sbd)}</td><td>${esc(v.name) || '<span class="muted">Chưa rõ</span>'}</td><td>${esc(v.code)}</td><td class="n">${r.essay.pages.length}</td><td class="n">${s.left && !s.done ? '' : `<b>${vn(s.sum)}</b>`}</td><td>${s.done ? s.label : `<span class="tag">${s.label}${d ? `, ${d} ý phân vân` : ''}</span>`}</td></tr>`; }).join('')}</tbody></table></div>` : ''}</section>
-    <section><details id="aiset"${LS.get('key', '') ? '' : ' open'}><summary style="cursor:pointer;font-weight:700;font-size:20px;padding:8px 0">AI chấm nháp${LS.get('key', '') ? ', đã có khoá' : ', chưa bật'}</summary>
+    <section><details id="aiset"${hasAI() ? '' : ' open'}><summary style="cursor:pointer;font-weight:700;font-size:20px;padding:8px 0">AI chấm nháp${own() ? ', dùng khoá riêng' : RELAY ? ', dùng chung, không cần khoá' : ''}</summary>
     <p>Không bắt buộc, chấm tay vẫn đủ chức năng. AI đọc chữ viết tay, cho điểm từng ý theo barem và khoanh chỗ sai. Bài nào cũng phải có thầy cô bấm duyệt thì điểm mới được cộng.</p>
+    <p><b>Không cần khoá:</b> mở một bài, bấm “Chấm bằng ứng dụng AI”. Trang đưa sẵn lời nhắc và ảnh để thầy cô dán vào Gemini, ChatGPT hay Claude của mình, rồi dán câu trả lời về.</p>
+    ${RELAY ? `<p><b>Tự động, dùng chung:</b> trạm AI của trang đã bật. Số lượt mỗi ngày có hạn và chia cho mọi người.</p><label class="f" style="max-width:300px;margin-bottom:14px">Mã dùng chung (nếu được cấp)<input id="code" autocomplete="off" value="${esc(LS.get('code', ''))}"></label>` : ''}
+    <details${own() ? ' open' : ''}><summary style="cursor:pointer;font-weight:600;padding:8px 0">Dùng khoá Gemini riêng để chạy tự động${RELAY ? ', không phụ thuộc lượt dùng chung' : ''}</summary>
     <p>Lấy khoá miễn phí tại <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>, rồi dán vào đây. Khoá chỉ lưu trong trình duyệt này, đừng nhập trên máy dùng chung.</p>
-    <div class="grid"><label class="f">Khoá Gemini<input type="password" id="key" autocomplete="off" value="${esc(LS.get('key', ''))}"></label><label class="f">Mô hình<select id="model">${[...new Set([LS.get('model', DEF), DEF, ...LS.get('models', '').split(',').filter(Boolean)])].map(m => `<option${m === LS.get('model', DEF) ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select></label><label class="f">Số lượt chấm mỗi bài<select id="pass"><option value="2">2 lượt, lệch nhau thì gắn cờ</option><option value="1"${LS.get('pass', '2') === '1' ? ' selected' : ''}>1 lượt, nhanh hơn</option></select></label><label class="f">Che đầu trang 1 giấy thường (%)<input type="number" id="mask" min="0" max="40" value="${esc(LS.get('mask', '12'))}"></label></div>
-    <div class="row" style="margin-top:14px"><button id="test">Kiểm tra khoá</button><button class="txt del" id="nokey">Xoá khoá khỏi máy</button></div></details></section>`;
+    <div class="grid"><label class="f">Khoá Gemini<input type="password" id="key" autocomplete="off" value="${esc(LS.get('key', ''))}"></label><label class="f">Mô hình<select id="model">${[...new Set([LS.get('model', DEF), DEF, ...LS.get('models', '').split(',').filter(Boolean)])].map(m => `<option${m === LS.get('model', DEF) ? ' selected' : ''}>${esc(m)}</option>`).join('')}</select></label></div><div class="row" style="margin-top:14px"><button id="test">Kiểm tra khoá</button><button class="txt del" id="nokey">Xoá khoá khỏi máy</button></div></details>
+    <div class="grid" style="margin-top:12px;max-width:560px"><label class="f">Số lượt chấm mỗi bài<select id="pass"><option value="2">2 lượt, lệch nhau thì gắn cờ</option><option value="1"${LS.get('pass', '2') === '1' ? ' selected' : ''}>1 lượt, nhanh hơn</option></select></label><label class="f">Che đầu trang 1 giấy thường (%)<input type="number" id="mask" min="0" max="40" value="${esc(LS.get('mask', '12'))}"></label></div>
+    </details></section>`;
     const re = () => tab(el);
     el.querySelectorAll('[data-set]').forEach(t => t.onchange = async () => { S[t.dataset.set].text = t.value; await syncAll(); re(); toast('Đã lưu barem'); }); el.querySelectorAll('[data-codes]').forEach(t => t.onchange = async () => { S[t.dataset.codes].codes = t.value.trim(); await syncAll(); re(); });
     el.querySelectorAll('[data-rm]').forEach(t => t.onclick = async () => { if (await sure('Xoá barem này?', 'Bài thuộc các mã đề này sẽ chưa có barem để chấm.')) { S.splice(+t.dataset.rm, 1); await syncAll(); re(); } });
@@ -161,6 +188,7 @@ CÁCH CHẤM
       for (const r of un) { if (stop || C.E !== ex || !el.isConnected) break; try { await aiGrade(r, s => el.isConnected && $('#st') && ($('#st').textContent = `Bài ${n + 1}/${un.length}: ${s}`)); n++; } catch (e) { err = e.message; if (!/barem|trả lời/.test(err)) break; } }
       if (el.isConnected && $('#up')) re(); toast(`AI đã chấm nháp ${n} bài${err ? '. ' + err : '. Mời thầy cô duyệt từng bài'}`);
     });
+    if ($('#code')) $('#code').onchange = e => LS.set('code', e.target.value.trim() || null);
     $('#key').onchange = e => { LS.set('key', e.target.value.trim() || null); }; $('#model').onchange = e => LS.set('model', e.target.value); $('#pass').onchange = e => LS.set('pass', e.target.value); $('#mask').onchange = e => LS.set('mask', String(Math.min(40, Math.max(0, toF(e.target.value)))));
     $('#nokey').onclick = () => { LS.set('key', null); LS.set('ok', null); re(); toast('Đã xoá khoá khỏi máy này'); };
     $('#test').onclick = async () => {
@@ -168,7 +196,7 @@ CÁCH CHẤM
       try { const x = await fetch(API + 'models?pageSize=200', { headers: { 'x-goog-api-key': k } }), j = await x.json(); if (!x.ok) throw 0; const m = (j.models || []).filter(y => (y.supportedGenerationMethods || []).includes('generateContent')).map(y => y.name.replace('models/', '')).filter(y => /flash|pro/.test(y) && !/image|tts|audio|live|embed|transcribe|banana/.test(y)); LS.set('models', m.join(',')); if (m.length && !m.includes(LS.get('model', DEF))) LS.set('model', m.includes(DEF) ? DEF : m.find(y => /flash$/.test(y)) || m[0]); re(); $('#aiset').open = true; toast('Khoá dùng được'); } catch { toast('Khoá chưa dùng được, kiểm tra lại khoá hoặc mạng'); }
     };
     $('#imp').onclick = async () => {
-      if (!(LS.get('key', ''))) { $('#aiset').open = true; $('#key').focus(); return toast('Cần khoá Gemini để đọc ảnh, PDF'); } const fs = await pick('image/*,.pdf', true); if (!fs.length) return; const b = $('#imp'); b.disabled = true; b.textContent = 'AI đang đọc…';
+      if (!hasAI()) { $('#aiset').open = true; return toast('Việc này cần AI tự động. Thầy cô có thể nhờ ứng dụng AI gõ lại barem rồi dán vào ô'); } const fs = await pick('image/*,.pdf', true); if (!fs.length) return; const b = $('#imp'); b.disabled = true; b.textContent = 'AI đang đọc…';
       try { const ps = []; for (const f of fs) ps.push({ inlineData: { mimeType: f.type || 'application/pdf', data: b64(await new Promise(k => { const q = new FileReader(); q.onload = () => k(q.result); q.readAsDataURL(f); })) } });
         const s = await call([{ text: `Đọc hướng dẫn chấm tự luận trong tài liệu và gõ lại thành văn bản thuần, đúng mẫu sau, không thêm lời nào khác, không dùng LaTeX hay Markdown, công thức viết thường như x² + 1, √2, 1/2:\n${EX}\nGiữ nguyên điểm từng ý như tài liệu. Câu có nhiều phần a, b thì mỗi phần một dòng Câu riêng. Bỏ qua phần trắc nghiệm. Chỗ nào không đọc rõ thì ghi [không rõ].` }, ...ps]);
         const i = S.findIndex(x => !x.text.trim()); if (i >= 0) S[i].text = s.trim(); else S.push({ codes: '', text: s.trim() }); await syncAll(); re(); toast('Đã gõ xong. Thầy cô đọc lại barem trước khi chấm'); } catch (e) { b.disabled = false; b.textContent = 'Nhờ AI gõ lại từ ảnh, PDF'; toast(e.message); }
@@ -190,7 +218,7 @@ CÁCH CHẤM
       return `<div class="row sp"><h2 style="margin:0">${esc(v.name || 'Chưa rõ tên')}</h2><a href="#/ky/${C.E.id}/tu-luan">Về danh sách</a></div>
       <div class="grid" style="margin:10px 0"><label class="f">SBD<input data-e="sbd" inputmode="numeric" maxlength="8" value="${esc(v.sbd)}" list="ds2"></label><label class="f">Mã đề<input data-e="code" inputmode="numeric" maxlength="4" value="${esc(v.code)}"></label>${v.st ? '' : `<label class="f">Họ và tên<input data-e="name" value="${esc(r.name)}"></label>`}</div><datalist id="ds2">${C.E.roster.map(x => `<option value="${esc(x.sbd)}">${esc(x.name)}</option>`).join('')}</datalist>
       <p class="score">${vn(s.sum)}<span style="font-size:20px;color:var(--mut)"> / ${vn(R.max)}</span></p>${R.qs.length ? '' : `<div class="warn">${v.code ? `Chưa có barem cho mã ${esc(v.code)}` : 'Chưa có barem, hoặc chưa biết mã đề'}. <a href="#/ky/${C.E.id}/tu-luan">Nhập barem</a></div>`}
-      <button id="ai1"${R.qs.length ? '' : ' disabled'}>${r.essay.ai ? 'Cho AI chấm lại' : 'Nhờ AI chấm nháp'}</button><p id="as" role="status" class="small" style="margin:8px 0"></p>
+      <div class="row" style="gap:8px">${hasAI() ? `<button id="ai1"${R.qs.length ? '' : ' disabled'}>${r.essay.ai ? 'Cho AI chấm lại' : 'Nhờ AI chấm nháp'}</button>` : ''}<button id="ai2"${hasAI() ? ' class="txt"' : ''}${R.qs.length ? '' : ' disabled'}>Chấm bằng ứng dụng AI</button></div><p id="as" role="status" class="small" style="margin:8px 0"></p>
       ${R.qs.map(q => `<h3 style="margin-top:14px">Câu ${esc(q.id)} <span class="muted small">${vn(r2(q.steps.reduce((a, x, k) => a + (r.essay.pts[`${q.id}.${k}`] ?? 0), 0)))} / ${vn(q.max)}</span></h3>${q.steps.map((x, k) => { const id = `${q.id}.${k}`, w = W[id]; return `<div class="step${w?.doubt ? ' db' : r.essay.pts[id] === undefined ? ' un' : ''}"><p>${esc(x.t)}</p><div class="seg" role="group" aria-label="Điểm câu ${esc(q.id)} ý ${k + 1}">${opts(x.p).map(z => `<button data-k="${esc(id)}" data-v="${z}" aria-pressed="${r.essay.pts[id] === z}">${vn(z)}</button>`).join('')}</div>${w && (w.t || w.read) ? `<p class="small">${w.read ? `<span class="muted">AI đọc: ${esc(w.read)}</span><br>` : ''}${esc(w.t)}</p>` : ''}</div>`; }).join('')}`).join('')}
       <h3 style="margin-top:22px">Ghi chú lỗi</h3>${o.length ? o.map((n, k) => `<div class="note"><b style="background:${COL[n.v]}">${k + 1}</b><div><textarea data-t="${n.id}" rows="2" aria-label="Ghi chú lỗi ${k + 1}" placeholder="Nguyên nhân sai">${esc(n.t)}</textarea><div class="row" style="gap:2px"><button class="txt" data-kind="${n.id}">${n.v === 'sai' ? 'Sai, đổi thành phân vân' : 'Phân vân, đổi thành sai'}</button><button class="txt del" data-x="${n.id}">Xoá</button></div></div></div>`).join('') : '<p class="muted small">Kéo chuột hoặc ngón tay trên bài để khoanh chỗ sai.</p>'}
       <label class="f" style="margin-top:18px">Nhận xét cho học sinh<textarea class="hand" data-c rows="4">${esc(r.essay.cmt)}</textarea></label>
@@ -224,6 +252,7 @@ CÁCH CHẤM
       if (b.id === 'zero') { S().forEach(s => { r.essay.pts[s.k] ??= 0; if (r.essay.why?.[s.k]) r.essay.why[s.k].doubt = false; }); change(); dp(); }
       if (b.id === 'ok') { const n = state(r).left; if (n) return toast(`Còn ${n} ý chưa cho điểm`); r.essay.done = true; await sync(r); toast(`Đã duyệt, ${vn(r.tl)} điểm tự luận`); const nx = L.slice(i + 1).find(x => !x.essay.done) || L.find(x => !x.essay.done); if (nx) location.hash = `#/ky/${C.E.id}/tu-luan/${nx.id}`; else dp(); }
       if (b.id === 'dl') { for (const [k, c] of (await render(r)).entries()) C.save(await new Promise(q => c.toBlob(q, 'image/jpeg', .85)), `${C.fname(view(r).name || view(r).sbd || 'bai')} tu luan ${k + 1}.jpg`); }
+      if (b.id === 'ai2' && await manual(r) && pn.isConnected) { ds(); dp(); toast('Đã nạp kết quả, mời thầy cô xem lại rồi duyệt'); }
       if (b.id === 'ai1') { if (Object.keys(r.essay.pts).length && !(await ask('<h2>Chấm lại bằng AI?</h2><p>Điểm đang có ở các ý của bài này sẽ bị thay bằng điểm AI chấm nháp.</p><div class="row"><button class="pri" value="ok">Chấm lại</button><button value="">Thôi</button></div>')).v) return; if (!(await consent())) return; const q = $('#ai1', pn); q.disabled = true; try { await aiGrade(r, s => { const t = $('#as', pn); if (t) t.textContent = s; }); if (el.isConnected && pn.isConnected) { ds(); dp(); toast('AI chấm nháp xong, mời thầy cô xem lại rồi duyệt'); } } catch (x) { q.disabled = false; if ($('#as', pn)) $('#as', pn).textContent = x.message; } }
     };
     pn.onchange = e => {

@@ -1,5 +1,5 @@
-const V = 'hoasen-chambai-4';
-const F = ['./', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'js/app.js', 'js/mix.js', 'js/omr.js', 'js/essay.js', 'js/sheet.js', 'vendor/jszip.min.js', 'vendor/xlsx.full.min.js', 'vendor/pdf.min.js', 'vendor/pdf.worker.min.js',
+const V = 'hoasen-chambai-5';
+const F = ['./', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'js/app.js', 'js/mix.js', 'js/omr.js', 'js/essay.js', 'js/config.js', 'js/sheet.js', 'vendor/jszip.min.js', 'vendor/xlsx.full.min.js', 'vendor/pdf.min.js', 'vendor/pdf.worker.min.js',
   ...['latin', 'latin-ext', 'vietnamese'].map(s => `fonts/patrick-hand-${s}-400-normal.woff2`),
   ...['latin', 'latin-ext', 'vietnamese'].flatMap(s => [400, 600, 700].map(w => `fonts/be-vietnam-pro-${s}-${w}-normal.woff2`))];
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(V).then(c => c.addAll(F))); });
